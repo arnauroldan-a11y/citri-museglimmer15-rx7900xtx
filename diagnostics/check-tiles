@@ -2,31 +2,45 @@
 # Check the kernels that can read a compact tensor format against a CPU
 # product from ggml's dequantize. Runs on the Vulkan GPU, so it is not part
 # of rake test. Q8_0 and IQ4_XS tensors serve as controls of the checker.
+# With a second tensor, the first is a gate and the second its up, each in
+# its own format, and only the SwiGLU kernels that read such pairs run.
+# ROWS=N reads only the first N rows.
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/compute'
 
-abort "usage: #{$0} MODEL.gguf TENSOR" unless ARGV.size == 2
+abort "usage: #{$0} MODEL.gguf TENSOR [UP_TENSOR]" unless ARGV.size.between?(2, 3)
 engine = Citri::Engine::MuseGlimmer15::RX7900XTX
 vk = engine::Compute
 weights = engine::Weights
 model = engine::GGUF.new(ARGV[0])
-tensor = model.tensors.fetch(ARGV[1])
-tile = engine::MuseGlimmer::TILES[tensor.type]
-abort "unsupported compact tensor type #{tensor.type}" unless tile && tile.last == :compact
-format = tile.first
-type = engine::GGUF::TYPES.index(tensor.type)
-cols, rows = tensor.dims
-abort 'expected a 2-D matrix' unless tensor.dims.size == 2 && cols % 256 == 0 && rows % 4 == 0
+tensors = ARGV.drop(1).map { |name| model.tensors.fetch(name) }
+pair = tensors.size == 2
+cols, rows = tensors.first.dims
+abort 'expected 2-D matrices of one size' unless tensors.all? { |t| t.dims == [cols, rows] } && cols % 256 == 0 && rows % 4 == 0
+rows = [rows, Integer(ENV['ROWS'])].min if ENV['ROWS']
 blocks = cols / 32
-row_bytes = weights.row_size(tensor)
-source = File.binread(model.path, row_bytes * rows, tensor.offset)
-packed = "\0" * source.bytesize
-status = weights.compact_tiles(type, source, packed, cols, rows)
-abort "compact_tiles returned #{status}" unless status.zero?
+Matrix = Struct.new(:type, :format, :row_bytes, :source, :packed)
+gate, up = tensors.map do |t|
+  tile = engine::MuseGlimmer::TILES[t.type]
+  abort "unsupported compact tensor type #{t.type}" unless tile && (pair || tile.last == :compact)
+  row_bytes = weights.row_size(t)
+  source = File.binread(model.path, row_bytes * rows, t.offset)
+  type = engine::GGUF::TYPES.index(t.type)
+  # Formats without a tile layout read the GGUF blocks.
+  packed = source
+  if tile.last == :compact
+    packed = "\0" * source.bytesize
+    status = weights.compact_tiles(type, source, packed, cols, rows)
+    abort "compact_tiles returned #{status}" unless status.zero?
+  end
+  Matrix.new(type, tile.first, row_bytes, source, packed)
+end
+up ||= gate
+format = gate.format
 tables = File.binread(File.expand_path('../build/iq-tables.bin', __dir__))
 
 # Arena regions, 16-word aligned as the engine's weights are.
-regions = { weights: packed.bytesize / 4, qx: 128 * blocks * 10, expanded: 128 * blocks * 16,
+regions = { weights: gate.packed.bytesize / 4 + 1, up: pair ? up.packed.bytesize / 4 + 1 : 0, qx: 128 * blocks * 10, expanded: 128 * blocks * 16,
             tables: tables.bytesize / 4, stats: 128 * rows / 16, out: 128 * rows }
 layout = {}
 words = 0
@@ -34,6 +48,7 @@ regions.each do |name, count|
   layout[name] = words
   words += (count + 15) / 16 * 16
 end
+layout[:up] = layout[:weights] unless pair
 arena_bytes = words * 4
 
 # Binary16 bits of the activation codes, as muse_expand_codes writes them.
@@ -77,9 +92,9 @@ def dot_product(cols, w, x)
   sum
 end
 
-def dequantize_row(weights, type, source, row_bytes, cols, row)
+def dequantize_row(weights, matrix, cols, row)
   floats = "\0" * (cols * 4)
-  weights.dequantize(type, source.byteslice(row * row_bytes, row_bytes), floats, cols)
+  weights.dequantize(matrix.type, matrix.source.byteslice(row * matrix.row_bytes, matrix.row_bytes), floats, cols)
   floats.unpack('e*')
 end
 
@@ -96,16 +111,17 @@ sample_rows.each { |r| sample_set[r] = true }
 
 # The small widths share the first tokens of one activation buffer; the
 # 128-token kernels are compared on all rows for some tokens and all tokens
-# for rows of every 128-row tile.
+# for rows of every 128-row tile. An entry holds the products with gate and up.
 ref_small = Array.new(small_tokens) { Array.new(rows) }
 ref_large_tokens = sample_tokens.to_h { |t| [t, Array.new(rows)] }
 ref_large_rows = {}
 rows.times do |row|
-  w = dequantize_row(weights, type, source, row_bytes, cols, row)
-  small_tokens.times { |t| ref_small[t][row] = dot_product(cols, w, xs_small[t]) }
-  sample_tokens.each { |t| ref_large_tokens[t][row] = dot_product(cols, w, xs_large[t]) }
+  ws = (pair ? [gate, up] : [gate]).map { |matrix| dequantize_row(weights, matrix, cols, row) }
+  products = ->(x) { ws.map { |w| dot_product(cols, w, x) } }
+  small_tokens.times { |t| ref_small[t][row] = products.call(xs_small[t]) }
+  sample_tokens.each { |t| ref_large_tokens[t][row] = products.call(xs_large[t]) }
   next unless sample_set[row]
-  ref_large_rows[row] = Array.new(large_tokens) { |t| dot_product(cols, w, xs_large[t]) }
+  ref_large_rows[row] = Array.new(large_tokens) { |t| products.call(xs_large[t]) }
 end
 ref_large = lambda do |token, row|
   ref_large_rows.key?(row) ? ref_large_rows[row][token] : ref_large_tokens.fetch(token)[row]
@@ -121,8 +137,8 @@ check = lambda do |name, out, refs, swiglu, tol, rows_checked, tokens_checked|
   tokens_checked.each do |token|
     base = token * rows
     rows_checked.each do |row|
-      y = refs.call(token, row)
-      expected = swiglu ? y / (1.0 + Math.exp(-y)) * y : y
+      g, u = refs.call(token, row)
+      expected = swiglu ? g / (1.0 + Math.exp(-g)) * (u || g) : g
       actual = out[base + row]
       error = (actual - expected).abs
       norm = error / (1.0 + expected.abs)
@@ -146,7 +162,7 @@ run = lambda do |shader, wave32, constants, params, groups_x, groups_y, inputs, 
   vk.open(arena_bytes, shader) do |ctx, arena|
     unless device
       device = vk.device_name(ctx).to_s
-      puts "#{device} / #{tensor.name} #{tensor.type} (#{format}) #{cols} x #{rows}"
+      puts "#{device} / #{tensors.map { |t| "#{t.name} #{t.type}" }.join(' + ')} (#{[gate, up].first(tensors.size).map(&:format).join(', ')}) #{cols} x #{rows}"
     end
     inputs.each { |name, bytes| arena[layout.fetch(name) * 4, bytes.bytesize] = bytes }
     status = if wave32
@@ -181,41 +197,55 @@ matrix = lambda do |x: 0, b: 0, stats: 0, stats_stride: 0|
     x, layout[:qx], layout[:out], cols, layout[:weights], b, layout[:tables], rows, stats, stats_stride
   a
 end
-small_inputs = { weights: packed, tables: tables, qx: qx_small }
-large_inputs = { weights: packed, tables: tables, qx: qx_large, expanded: expanded_large }
+matrices = pair ? { weights: gate.packed, up: up.packed } : { weights: gate.packed }
+small_inputs = matrices.merge(tables: tables, qx: qx_small)
+large_inputs = matrices.merge(tables: tables, qx: qx_large, expanded: expanded_large)
 stats_zero = "\0" * (regions[:stats] * 4)
 raw_rows = (0...rows)
-small_tol = 2e-5
+# compact_dot rounds these formats' block scales to binary16 (up to 2**-11
+# of each term, and Q4_K's and Q5_K's terms partly cancel).
+rounded = %w[Q2_K Q3_K Q4_K Q5_K Q6_K IQ1_S IQ1_M]
+small_tol = tensors.any? { |t| rounded.include?(t.type) } ? 1e-3 : 2e-5
 matrix_tol = 5e-3
 
 # Decode and the small verification widths share the first tokens.
-out = run.call(shader.call('tile_matvec'), true, [format, 0], projection.call, rows / 4, 1, small_inputs, rows * 4)
-check.call('tile_matvec', out, ref_small_at, false, small_tol, raw_rows, [0])
-out = run.call(shader.call('tile_matvec'), true, [format, format], projection.call(b: layout[:weights]), rows / 4, 1,
+unless pair
+  out = run.call(shader.call('tile_matvec'), true, [format, 0], projection.call, rows / 4, 1, small_inputs, rows * 4)
+  check.call('tile_matvec', out, ref_small_at, false, small_tol, raw_rows, [0])
+end
+out = run.call(shader.call('tile_matvec'), true, [format, up.format], projection.call(b: layout[:up]), rows / 4, 1,
                small_inputs, rows * 4)
 check.call('tile_matvec swiglu', out, ref_small_at, true, small_tol, raw_rows, [0])
 
-out = run.call(shader.call('tile_prompt'), false, [format, 0], projection.call, rows / 4, 1, small_inputs, rows * 8 * 4)
-check.call('tile_prompt', out, ref_small_at, false, small_tol, raw_rows, (0...8))
-out = run.call(shader.call('tile_prompt'), false, [format, format], projection.call(b: layout[:weights]), rows / 4, 1,
+unless pair
+  out = run.call(shader.call('tile_prompt'), false, [format, 0], projection.call, rows / 4, 1, small_inputs, rows * 8 * 4)
+  check.call('tile_prompt', out, ref_small_at, false, small_tol, raw_rows, (0...8))
+end
+out = run.call(shader.call('tile_prompt'), false, [format, up.format], projection.call(b: layout[:up]), rows / 4, 1,
                small_inputs, rows * 8 * 4)
 check.call('tile_prompt swiglu', out, ref_small_at, true, small_tol, raw_rows, (0...8))
 
-out = run.call(shader.call('qwen4_verify_partial'), false, [format, 0], projection.call(used: 3), rows / 4, 1,
-               small_inputs, rows * 3 * 4)
-check.call('qwen4_verify_partial', out, ref_small_at, false, small_tol, raw_rows, (0...3))
-out = run.call(shader.call('qwen4_verify_partial'), false, [format, format], projection.call(b: layout[:weights], used: 3),
+unless pair
+  out = run.call(shader.call('qwen4_verify_partial'), false, [format, 0], projection.call(used: 3), rows / 4, 1,
+                 small_inputs, rows * 3 * 4)
+  check.call('qwen4_verify_partial', out, ref_small_at, false, small_tol, raw_rows, (0...3))
+end
+out = run.call(shader.call('qwen4_verify_partial'), false, [format, up.format], projection.call(b: layout[:up], used: 3),
                rows / 4, 1, small_inputs, rows * 3 * 4)
 check.call('qwen4_verify_partial swiglu', out, ref_small_at, true, small_tol, raw_rows, (0...3))
 
-if (rows % 8).zero?
+if pair && gate.format != up.format
+  puts 'skipped muse_verify_rows* (gate and up differ in format)'
+elsif (rows % 8).zero?
   [2, 4, 8].each do |tokens|
-    out = run.call(shader.call("muse_verify_rows#{tokens}"), true, [format, 0], rows_kernel.call(tokens), rows / 8, 1,
-                   small_inputs, rows * tokens * 4)
-    check.call("muse_verify_rows#{tokens}", out, ref_small_at, false, small_tol, raw_rows, (0...tokens))
+    unless pair
+      out = run.call(shader.call("muse_verify_rows#{tokens}"), true, [format, 0], rows_kernel.call(tokens), rows / 8, 1,
+                     small_inputs, rows * tokens * 4)
+      check.call("muse_verify_rows#{tokens}", out, ref_small_at, false, small_tol, raw_rows, (0...tokens))
+    end
     swiglu_inputs = small_inputs.merge(stats: stats_zero)
     out = run.call(shader.call("muse_verify_rows_swiglu#{tokens}"), true, [format, 0],
-                   rows_kernel.call(tokens, b: layout[:weights], stats: layout[:stats]), rows / 8, 1,
+                   rows_kernel.call(tokens, b: layout[:up], stats: layout[:stats]), rows / 8, 1,
                    swiglu_inputs, rows * tokens * 4)
     check.call("muse_verify_rows_swiglu#{tokens}", out, ref_small_at, true, small_tol, raw_rows, (0...tokens))
   end
@@ -223,23 +253,27 @@ else
   puts "skipped muse_verify_rows* (#{rows} rows are not a multiple of 8)"
 end
 
-if (rows % 128).zero?
-  out = run.call(shader.call('muse_matrix_f16'), true, [format, 0], matrix.call(x: layout[:expanded]),
-                 rows / 128, 1, large_inputs, rows * large_tokens * 4)
-  check.call('muse_matrix_f16 tokens', out, ref_large, false, matrix_tol, raw_rows, sample_tokens)
-  check.call('muse_matrix_f16 rows', out, ref_large, false, matrix_tol, sample_rows, (0...large_tokens))
+if (rows % 128).zero? && [gate, up].all? { |m| engine::MuseGlimmer::BACKBONE_FORMATS.include?(m.format) }
+  unless pair
+    out = run.call(shader.call('muse_matrix_f16'), true, [format, 0], matrix.call(x: layout[:expanded]),
+                   rows / 128, 1, large_inputs, rows * large_tokens * 4)
+    check.call('muse_matrix_f16 tokens', out, ref_large, false, matrix_tol, raw_rows, sample_tokens)
+    check.call('muse_matrix_f16 rows', out, ref_large, false, matrix_tol, sample_rows, (0...large_tokens))
+  end
   swiglu_inputs = large_inputs.merge(stats: stats_zero)
-  out = run.call(shader.call('muse_matrix_f16_swiglu'), true, [format, 0],
-                 matrix.call(x: layout[:expanded], b: layout[:weights], stats: layout[:stats], stats_stride: rows / 16),
+  out = run.call(shader.call('muse_matrix_f16_swiglu'), true, [format, up.format],
+                 matrix.call(x: layout[:expanded], b: layout[:up], stats: layout[:stats], stats_stride: rows / 16),
                  rows / 64, 1, swiglu_inputs, rows * large_tokens * 4)
   check.call('muse_matrix_f16_swiglu tokens', out, ref_large, true, matrix_tol, raw_rows, sample_tokens)
   check.call('muse_matrix_f16_swiglu rows', out, ref_large, true, matrix_tol, sample_rows, (0...large_tokens))
-  out = run.call(shader.call('qwen4_backbone_wmma'), true, [format, 0], matrix.call,
-                 rows / 128, 1, large_inputs, rows * large_tokens * 4)
-  check.call('qwen4_backbone_wmma tokens', out, ref_large, false, matrix_tol, raw_rows, sample_tokens)
-  check.call('qwen4_backbone_wmma rows', out, ref_large, false, matrix_tol, sample_rows, (0...large_tokens))
+  unless pair
+    out = run.call(shader.call('qwen4_backbone_wmma'), true, [format, 0], matrix.call,
+                   rows / 128, 1, large_inputs, rows * large_tokens * 4)
+    check.call('qwen4_backbone_wmma tokens', out, ref_large, false, matrix_tol, raw_rows, sample_tokens)
+    check.call('qwen4_backbone_wmma rows', out, ref_large, false, matrix_tol, sample_rows, (0...large_tokens))
+  end
 else
-  puts "skipped muse_matrix_f16, qwen4_backbone_wmma (#{rows} rows are not a multiple of 128)"
+  puts "skipped muse_matrix_f16, qwen4_backbone_wmma (#{rows} rows are not a multiple of 128, or a format they do not read)"
 end
 
 exit(failures.zero? ? 0 : 1)

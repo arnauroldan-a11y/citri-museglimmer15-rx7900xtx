@@ -236,7 +236,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # Verification widths under eight read each weight once for all rows.
       return :partial if @batch < 8
       unless (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 64).zero? &&
-             BACKBONE_FORMATS.include?(first) && [0, first].include?(second)
+             BACKBONE_FORMATS.include?(first) && [0, *BACKBONE_FORMATS].include?(second)
         return :tile
       end
       # FP16 products of the weights expanded with their block scales
@@ -302,16 +302,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
-        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/64, @batch/tile]
+        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, shader == 'muse_matrix_f16' ? second : 0]), params.pack('L16'), rows/64, @batch/tile]
         @expanded_until = @prompt_dispatches.size
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
       end
       gate, up = @gate_up_rows.fetch(rows)
-      [[gate, args[4]], [up, args[5]]].each do |out, weight|
+      [[gate, args[4], first], [up, args[5], second]].each do |out, weight, format|
         params = args.dup
         params[2], params[4], params[5] = out, weight, 0
-        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/tile]
+        @prompt_dispatches << [prompt_kernel(shader, [format, 0]), params.pack('L16'), rows/tile, @batch/tile]
       end
       @expanded_until = @prompt_dispatches.size
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)

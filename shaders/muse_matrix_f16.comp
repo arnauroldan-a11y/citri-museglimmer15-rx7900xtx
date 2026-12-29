@@ -20,10 +20,16 @@
 // blocks load and decode while the current one computes.
 //
 // SWIGLU: as muse_matrix_int8 (rows alternate sixteen gate and sixteen up
-// rows; silu(gate)*up and op 26's statistics for 64 rows).
+// rows; silu(gate)*up and op 26's statistics for 64 rows). Specialization
+// constant 1 is up's format, which may differ from gate's.
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride; } p;
 layout(constant_id=0) const uint format=44;
+#ifdef SWIGLU
+layout(constant_id=1) const uint up_format=44;
+#else
+#define up_format format
+#endif
 #include "private_words.glsl"
 #define WEIGHT_DATA private_words
 #include "tile_dot.glsl"
@@ -89,8 +95,14 @@ uvec2 weight_pair(QuantBlock block,uint fmt,uint j) {
 struct Staged { QuantBlock block; uvec4 x[XBLOCKS][4]; };
 uint block_base, weight_block, x_at;
 
+// Whether this thread's row is up's and decodes another format than gate's:
+// constant when they share one. Thirty-two consecutive threads (a wave)
+// stage rows of one matrix.
+bool other_format() { return up_format!=format && (gl_LocalInvocationIndex>>1)%32>=16; }
+
 void fetch(uint s,out Staged d) {
-    load_quant_block(block_base,(format&255)-32,weight_block+2*s,d.block);
+    if(other_format()) load_quant_block(block_base,(up_format&255)-32,weight_block+2*s,d.block);
+    else load_quant_block(block_base,(format&255)-32,weight_block+2*s,d.block);
     [[unroll]] for(uint u=0;u<XBLOCKS;u++) {
         uint at=x_at+u*128*(p.cols/32)*16+32*s;
         [[unroll]] for(uint k=0;k<4;k++) d.x[u][k]=uvec4(w[at+4*k],w[at+4*k+1],w[at+4*k+2],w[at+4*k+3]);
@@ -99,9 +111,11 @@ void fetch(uint s,out Staged d) {
 
 void store(Staged d) {
     uint tid=gl_LocalInvocationIndex, at=(tid>>1)*STRIDE+4*(tid&1u);
-    uint fmt=(format&255)-32;
+    bool other=other_format();
     [[unroll]] for(uint k=0;k<4;k++) {
-        uvec2 a=weight_pair(d.block,fmt,2*k), b=weight_pair(d.block,fmt,2*k+1);
+        uvec2 a, b;
+        if(other) a=weight_pair(d.block,(up_format&255)-32,2*k), b=weight_pair(d.block,(up_format&255)-32,2*k+1);
+        else a=weight_pair(d.block,(format&255)-32,2*k), b=weight_pair(d.block,(format&255)-32,2*k+1);
         weights[at+k]=uvec4(a,b);
         [[unroll]] for(uint u=0;u<XBLOCKS;u++) {
             activations[at+u*128*STRIDE+k]=d.x[u][k];
