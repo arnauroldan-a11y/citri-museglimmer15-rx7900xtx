@@ -80,6 +80,7 @@ uvec2 expand_bytes(uint v,bool signed_codes,float scale,float bias) {
 }
 
 uvec2 weight_pair(QuantBlock block,uint fmt,uint j) {
+    fmt=BASE_TYPE(fmt);
     if(fmt==G_IQ3S || fmt==G_IQ3XXS) {
         float scale=block.d*block.factors.x*(fmt==G_IQ3S ? 1.0 : 0.5);
         return expand_bytes(block.codes[j],true,scale,0);
@@ -93,7 +94,16 @@ uvec2 weight_pair(QuantBlock block,uint fmt,uint j) {
 // Thread t stages row (and token) t/2, block t%2 of each stage.
 #define XBLOCKS (TOKENS/128)
 struct Staged { QuantBlock block; uvec4 x[XBLOCKS][4]; };
+// block_base, weight_block: the tensor and the index of the row's block; in
+// the :dense layout, the row's strip and its lane there.
 uint block_base, weight_block, x_at;
+
+void load_weights(uint fmt,uint s,out QuantBlock block) {
+    if(DENSE(fmt)) {
+        uint b=2*s+(gl_LocalInvocationIndex&1u);
+        load_dense_block(block_base+b/8*dense_group_words(BASE_TYPE(fmt)),BASE_TYPE(fmt),weight_block,b%8,block);
+    } else load_quant_block(block_base,fmt,weight_block+2*s,block);
+}
 
 // Whether this thread's row is up's and decodes another format than gate's:
 // constant when they share one. Thirty-two consecutive threads (a wave)
@@ -101,8 +111,8 @@ uint block_base, weight_block, x_at;
 bool other_format() { return up_format!=format && (gl_LocalInvocationIndex>>1)%32>=16; }
 
 void fetch(uint s,out Staged d) {
-    if(other_format()) load_quant_block(block_base,(up_format&255)-32,weight_block+2*s,d.block);
-    else load_quant_block(block_base,(format&255)-32,weight_block+2*s,d.block);
+    if(other_format()) load_weights((up_format&255)-32,s,d.block);
+    else load_weights((format&255)-32,s,d.block);
     [[unroll]] for(uint u=0;u<XBLOCKS;u++) {
         uint at=x_at+u*128*(p.cols/32)*16+32*s;
         [[unroll]] for(uint k=0;k<4;k++) d.x[u][k]=uvec4(w[at+4*k],w[at+4*k+1],w[at+4*k+2],w[at+4*k+3]);
@@ -145,9 +155,15 @@ void main() {
     MAT(float,gl_MatrixUseAccumulator) acc[2][PANELS];
     [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<PANELS;c++) acc[r][c]=MAT(float,gl_MatrixUseAccumulator)(0.0);
     {
-        uint row=tid>>1, base;
-        weight_block=weight_row(row0,row,base)*blocks+(tid&1u);
-        block_base=base;
+        uint row=tid>>1, base, fmt=(other_format() ? up_format&255 : format&255)-32;
+        uint wr=weight_row(row0,row,base);
+        if(DENSE(fmt)) {
+            block_base=base+wr/32*(blocks/8)*dense_group_words(BASE_TYPE(fmt));
+            weight_block=wr%32;
+        } else {
+            weight_block=wr*blocks+(tid&1u);
+            block_base=base;
+        }
         x_at=p.x+((token0+row)*blocks+(tid&1u))*16;
     }
     Staged even, odd;

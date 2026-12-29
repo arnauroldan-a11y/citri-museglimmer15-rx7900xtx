@@ -5,6 +5,12 @@
 # With a second tensor, the first is a gate and the second its up, each in
 # its own format, and only the SwiGLU kernels that read such pairs run.
 # ROWS=N reads only the first N rows.
+# Matrices that the engine keeps in the :dense layout are also checked there:
+# every kernel that reads it against ggml, muse_dense's widths against each
+# other bit for bit, and the prompt kernel against its result from the tiles.
+# MUTATE=1 changes one integer scale in each of the first 32 rows of the dense
+# copy: each of those checks must then fail, and the script succeeds only if
+# they do.
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/compute'
 
@@ -19,7 +25,13 @@ cols, rows = tensors.first.dims
 abort 'expected 2-D matrices of one size' unless tensors.all? { |t| t.dims == [cols, rows] } && cols % 256 == 0 && rows % 4 == 0
 rows = [rows, Integer(ENV['ROWS'])].min if ENV['ROWS']
 blocks = cols / 32
-Matrix = Struct.new(:type, :format, :row_bytes, :source, :packed)
+Matrix = Struct.new(:type, :format, :row_bytes, :source, :packed, :dense, :dense_format)
+muse = engine::MuseGlimmer
+MUTATE = ENV['MUTATE'] == '1'
+# Where the first integer scale of the dense strips lies, in bytes; the next row's is a few bytes on.
+SCALE_BYTES = { 'Q4_K' => 64*128, 'Q5_K' => 64*128, 'Q6_K' => 64*128, 'IQ3_S' => 26*128, 'IQ2_XS' => 16*128, 'IQ2_S' => 18*128,
+                'IQ4_XS' => 32*128+4, 'IQ3_XXS' => 16*128+3, 'IQ2_XXS' => 8*128+3 }.freeze
+check_dense = (rows % 64).zero? && tensors.all? { |t| muse::DENSE_TYPES.include?(t.type) || muse::DENSE_SMALL_TYPES.include?(t.type) }
 gate, up = tensors.map do |t|
   tile = engine::MuseGlimmer::TILES[t.type]
   abort "unsupported compact tensor type #{t.type}" unless tile && (pair || tile.last == :compact)
@@ -33,7 +45,21 @@ gate, up = tensors.map do |t|
     status = weights.compact_tiles(type, source, packed, cols, rows)
     abort "compact_tiles returned #{status}" unless status.zero?
   end
-  Matrix.new(type, tile.first, row_bytes, source, packed)
+  if check_dense
+    dense = "\0" * (weights.dense_row_size(t) * rows)
+    status = weights.iq_dense(type, source, dense, cols, rows)
+    abort "iq_dense returned #{status}" unless status.zero?
+    if MUTATE && t.equal?(tensors.first)
+      step = { 'IQ3_S' => 4, 'IQ2_XS' => 8, 'IQ2_S' => 8, 'IQ4_XS' => 8 }.fetch(t.type, 16)
+      32.times do |row|
+        at = SCALE_BYTES.fetch(t.type) + row * step
+        dense.setbyte(at, dense.getbyte(at) ^ (t.type.end_with?('XXS') ? 0x50 : 0x05))
+      end
+    end
+    units = muse::DENSE_UNITS_NAMES.any? { |name| t.name.end_with?("#{name}.weight") }
+    dense_format = tile.first + (units ? muse::DENSE_UNITS : muse::DENSE_PLAIN)
+  end
+  Matrix.new(type, tile.first, row_bytes, source, packed, dense, dense_format)
 end
 up ||= gate
 format = gate.format
@@ -42,6 +68,10 @@ tables = File.binread(File.expand_path('../build/iq-tables.bin', __dir__))
 # Arena regions, 16-word aligned as the engine's weights are.
 regions = { weights: gate.packed.bytesize / 4 + 1, up: pair ? up.packed.bytesize / 4 + 1 : 0, qx: 128 * blocks * 10, expanded: 128 * blocks * 16,
             tables: tables.bytesize / 4, stats: 128 * rows / 16, out: 128 * rows }
+slices = [muse::DENSE_SLICES, cols / 256].min
+if check_dense
+  regions.merge!(dense: gate.dense.bytesize / 4, dense_up: pair ? up.dense.bytesize / 4 : 0, scratch: rows / 64 * (1 + slices * 64 * 8) + 16)
+end
 layout = {}
 words = 0
 regions.each do |name, count|
@@ -49,6 +79,7 @@ regions.each do |name, count|
   words += (count + 15) / 16 * 16
 end
 layout[:up] = layout[:weights] unless pair
+layout[:dense_up] = layout[:dense] if check_dense && !pair
 arena_bytes = words * 4
 
 # Binary16 bits of the activation codes, as muse_expand_codes writes them.
@@ -165,6 +196,9 @@ run = lambda do |shader, wave32, constants, params, groups_x, groups_y, inputs, 
       puts "#{device} / #{tensors.map { |t| "#{t.name} #{t.type}" }.join(' + ')} (#{[gate, up].first(tensors.size).map(&:format).join(', ')}) #{cols} x #{rows}"
     end
     inputs.each { |name, bytes| arena[layout.fetch(name) * 4, bytes.bytesize] = bytes }
+    # Rows that the kernel leaves out must fail the check.
+    arena[layout[:out] * 4, out_bytes] = [0x7fc00000].pack('L<') * (out_bytes / 4)
+    arena[layout[:scratch] * 4, rows / 64 * 4] = "\0" * (rows / 64 * 4) if check_dense
     status = if wave32
                vk.add_wave32_variant(ctx, code, code.bytesize, constants.size, constants.pack('L*'))
              else
@@ -174,7 +208,13 @@ run = lambda do |shader, wave32, constants, params, groups_x, groups_y, inputs, 
     vk.record_grid(ctx, 1, params.pack('L16'), groups_x, groups_y, 1)
     vk.check(vk.finish(ctx))
     vk.check(vk.run(ctx))
-    arena[layout[:out] * 4, out_bytes].unpack('e*')
+    $raw = arena[layout[:out] * 4, out_bytes]
+    $peaks = arena[layout[:stats] * 4, 64 * 8 * 4].unpack('e*')
+    if check_dense && arena[layout[:scratch] * 4, rows / 64 * 4].count("\0") != rows / 64 * 4
+      puts "#{File.basename(shader)}: slice counters are not back at zero"
+      failures += 1
+    end
+    $raw.unpack('e*')
   end
 end
 
@@ -274,6 +314,98 @@ if (rows % 128).zero? && [gate, up].all? { |m| engine::MuseGlimmer::BACKBONE_FOR
   end
 else
   puts "skipped muse_matrix_f16, qwen4_backbone_wmma (#{rows} rows are not a multiple of 128, or a format they do not read)"
+end
+
+if check_dense
+  tiles_failures = failures
+  dense_checks = 0
+  failures = 0
+  same = lambda do |name, a, b|
+    dense_checks += 1
+    equal = a == b
+    failures += 1 unless equal
+    differ = equal ? 0 : a.unpack('L<*').zip(b.unpack('L<*')).count { |x, y| x != y }
+    puts format('%-44s %s', name, equal ? 'same bits' : "FAIL: #{differ} of #{a.bytesize / 4} words differ")
+  end
+  compare = lambda do |*args|
+    dense_checks += 1
+    check.call(*args)
+  end
+  f = [gate.dense_format, pair ? up.dense_format : 0]
+  cut = pair ? (f[0] == f[1] ? 'swiglu' : 'mixed') : muse.dense_plain?(f[0]) ? 'plain' : 'units'
+  groups = pair ? rows / (cut == 'swiglu' ? 32 : 64) : rows / 64 * (cut == 'units' ? slices : 1)
+  # The activations of the first `count` tokens as muse_rows packs them for `width`.
+  pack = lambda do |width|
+    token = Array.new(width) { |t| qx_small.byteslice(t * blocks * 40, blocks * 40) }
+    codes = token.map { |row| Array.new(blocks) { |b| row.byteslice(b * 40 + 4, 32) }.join }
+    sums = token.map { |row| Array.new(blocks) { |b| row.byteslice(b * 40 + 36, 4) } }
+    Array.new(cols / 256) do |g|
+      Array.new(16) { |k| codes.map { |c| c.byteslice(g * 256 + k * 16, 16) }.join }.join + sums.map { |x| x[8 * g, 8].join }.join
+    end.join + token.map { |row| row.byteslice(0, 4) }.join
+  end
+  dense_run = lambda do |width, qx, tokens, packed|
+    a = Array.new(16, 0)
+    a[1], a[2], a[3], a[4], a[5], a[8], a[9], a[10], a[12], a[13], a[14] =
+      layout[:qx], layout[:out], cols, layout[:dense], pair ? layout[:dense_up] : 0, layout[:tables], rows, pair && width > 1 ? layout[:stats] : 0, tokens, layout[:scratch], slices
+    constants = width == 1 ? f : [f[0], (packed ? width : 0) | (cut == 'mixed' ? f[1] << 8 : 0)]
+    inputs = { dense: gate.dense, tables: tables, qx: qx, stats: "\0" * (64 * 8 * 4) }
+    inputs[:dense_up] = up.dense if pair
+    run.call(shader.call("muse_dense_#{cut}#{width}"), false, constants, a, groups, 1, inputs, rows * width * 4)
+  end
+  # Every token alone, as decode reads it: what each width must repeat.
+  alone = Array.new(small_tokens) do |t|
+    out = dense_run.call(1, qx_small.byteslice(t * blocks * 40, blocks * 40), 1, false)
+    compare.call("muse_dense_#{cut}1 token #{t}", out, ->(_, row) { ref_small[t][row] }, pair, 2e-5, raw_rows, [0]) if [0, 7].include?(t)
+    $raw
+  end
+  [2, 4, 8].each do |width|
+    [true, false].each do |packed|
+      name = "muse_dense_#{cut}#{width}#{' packed' if packed}"
+      out = dense_run.call(width, packed ? pack.call(width) : qx_small, width, packed)
+      compare.call(name, out, ref_small_at, pair, 2e-5, raw_rows, (0...width))
+      if MUTATE
+        # All widths read the same changed scale: they agree with each other.
+      else
+        same.call("#{name} = one at a time", $raw, alone.first(width).join)
+      end
+      next unless pair && !MUTATE
+      peaks = Array.new(width) { |t| out[t * rows, rows].map(&:abs).max }
+      got = Array.new(width) { |t| $peaks[64 * t, 64].max }
+      same.call("#{name} peaks", got.pack('e*'), peaks.pack('e*'))
+    end
+  end
+  # Three tokens in the kernel for four.
+  unless MUTATE
+    dense_run.call(4, pack.call(4), 3, true)
+    same.call("muse_dense_#{cut}4 with three tokens", $raw.byteslice(0, 3 * rows * 4), alone.first(3).join)
+  end
+  # The kernels that read any format, and the same blocks from the tiles.
+  dense_inputs = { dense: gate.dense, tables: tables }
+  dense_inputs[:dense_up] = up.dense if pair
+  a = projection.call(b: pair ? layout[:dense_up] : 0, used: 3)
+  a[4] = layout[:dense]
+  { 'tile_matvec' => [true, 1], 'tile_prompt' => [false, 8], 'qwen4_verify_partial' => [false, 3] }.each do |name, (wave32, tokens)|
+    out = run.call(shader.call(name), wave32, f, a, rows / 4, 1, dense_inputs.merge(qx: qx_small), rows * tokens * 4)
+    compare.call("#{name} dense", out, ref_small_at, pair, small_tol, raw_rows, (0...tokens))
+  end
+  if (rows % 128).zero?
+    name = pair ? 'muse_matrix_f16_swiglu' : 'muse_matrix_f16'
+    grid = pair ? rows / 64 : rows / 128
+    from_tiles, from_dense = [[:weights, :up, [gate.format, pair ? up.format : 0]], [:dense, :dense_up, f]].map do |first, second, formats|
+      a = matrix.call(x: layout[:expanded], b: pair ? layout[second] : 0, stats: pair ? layout[:stats] : 0, stats_stride: rows / 16)
+      a[4] = layout[first]
+      inputs = (first == :weights ? matrices.merge(tables: tables) : dense_inputs).merge(qx: qx_large, expanded: expanded_large, stats: stats_zero)
+      out = run.call(shader.call(name), true, formats, a, grid, 1, inputs, rows * large_tokens * 4)
+      compare.call("#{name} dense", out, ref_large, pair, matrix_tol, raw_rows, sample_tokens) if first == :dense && !MUTATE
+      $raw
+    end
+    same.call("#{name}: dense = tiles", from_dense, from_tiles)
+  end
+  if MUTATE
+    puts "MUTATE: #{failures} of #{dense_checks} dense checks failed, tiles #{tiles_failures} failed"
+    exit(failures == dense_checks ? 0 : 1)
+  end
+  failures += tiles_failures
 end
 
 exit(failures.zero? ? 0 : 1)

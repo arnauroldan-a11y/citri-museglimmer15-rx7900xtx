@@ -16,6 +16,7 @@ build/iq-tables.bin: build/iq-tables
 
 # The kernels Muse Glimmer loads (see lib/citri/engine/museglimmer15/rx7900xtx).
 SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_features \
+    muse_dense_units1 muse_dense_units2 muse_dense_units4 muse_dense_units8 muse_dense_plain1 muse_dense_plain2 muse_dense_plain4 muse_dense_plain8 muse_dense_swiglu1 muse_dense_swiglu2 muse_dense_swiglu4 muse_dense_swiglu8 muse_dense_mixed1 muse_dense_mixed2 muse_dense_mixed4 muse_dense_mixed8 \
     muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_swiglu muse_move_rows muse_norm muse_norm_scalar muse_prompt_attention muse_prompt_attention4 \
     muse_prompt_attention_full muse_prompt_attention_full_short muse_rows1 muse_rows2 muse_rows4 muse_rows8 muse_rows_swiglu1 muse_rows_swiglu2 muse_rows_swiglu4 muse_rows_swiglu8 muse_selector muse_verify_f16 muse_verify_int8 \
     muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
@@ -42,6 +43,54 @@ build/muse_attention.spv: shaders/muse_attention.comp shaders/token_dispatch.gls
 
 build/muse_attention_prompt.spv: shaders/muse_attention.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
+
+build/muse_dense_units1.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DTOKENS=1 -O $< -o $@
+
+build/muse_dense_units2.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DTOKENS=2 -O $< -o $@
+
+build/muse_dense_units4.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DTOKENS=4 -O $< -o $@
+
+build/muse_dense_units8.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DTOKENS=8 -O $< -o $@
+
+build/muse_dense_plain1.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DPLAIN -DTOKENS=1 -O $< -o $@
+
+build/muse_dense_plain2.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DPLAIN -DTOKENS=2 -O $< -o $@
+
+build/muse_dense_plain4.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DPLAIN -DTOKENS=4 -O $< -o $@
+
+build/muse_dense_plain8.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DPLAIN -DTOKENS=8 -O $< -o $@
+
+build/muse_dense_swiglu1.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=1 -O $< -o $@
+
+build/muse_dense_swiglu2.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=2 -O $< -o $@
+
+build/muse_dense_swiglu4.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=4 -O $< -o $@
+
+build/muse_dense_swiglu8.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=8 -O $< -o $@
+
+build/muse_dense_mixed1.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DMIXED -DTOKENS=1 -O $< -o $@
+
+build/muse_dense_mixed2.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DMIXED -DTOKENS=2 -O $< -o $@
+
+build/muse_dense_mixed4.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DMIXED -DTOKENS=4 -O $< -o $@
+
+build/muse_dense_mixed8.spv: shaders/muse_dense.comp | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DMIXED -DTOKENS=8 -O $< -o $@
 
 build/muse_features.spv: shaders/muse_features.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
