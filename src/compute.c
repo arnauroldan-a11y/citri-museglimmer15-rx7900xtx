@@ -324,7 +324,11 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         VkQueueFamilyProperties *families = calloc(n, sizeof(*families));
         if (!families) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
-        while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+        /* The graphics queue also runs compute, but a desktop on this GPU draws
+         * with it and would wait behind each submission. */
+        while (family < n && (families[family].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) != VK_QUEUE_COMPUTE_BIT) ++family;
+        if (family == n)
+            for (family = 0; family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT); ++family);
         timestamps = family < n && families[family].timestampValidBits == 64;
         int sparse_queue = family < n && (families[family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
         free(families);
