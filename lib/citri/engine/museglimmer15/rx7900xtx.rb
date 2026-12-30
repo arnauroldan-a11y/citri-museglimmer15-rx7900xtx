@@ -37,7 +37,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--gpu-sessions N' => 'Sessions kept in GPU memory (default: as many as fit beside the image encoder)',
       '--cache-sessions N' => 'Deprecated, has no effect: --cache-size alone limits the prompt cache',
       '--cache-storage MODE' => 'Prompt cache storage: file or ram (default ram)',
-      '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)'
+      '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)',
+      '--cache-spacing N' => 'Least distance between checkpoints of the prompt cache, in tokens (default 8192)'
     }
   end
 
@@ -50,7 +51,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, chat_template_kwargs: {}, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, parallel: 1, gpu_sessions: nil, cache_sessions: nil, cache_storage: :ram, cache_size: 4096,
-                 tolerant_tool_calls: nil, recode: nil, graphics_queue: nil, share_drafter: false)
+                 cache_spacing: Citri::PromptCache::SPACING, tolerant_tool_calls: nil, recode: nil, graphics_queue: nil, share_drafter: false)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
@@ -80,6 +81,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     raise ArgumentError, 'cache-storage must be file or ram' unless %i[file ram].include?(storage)
     budget = integer('cache-size', cache_size)
     raise ArgumentError, 'cache-size must be nonnegative' if budget.negative?
+    spacing = integer('cache-spacing', cache_spacing)
+    raise ArgumentError, 'cache-spacing must be a positive multiple of 512' unless spacing.positive? && (spacing % 512).zero?
     @sampling_options = {temperature: temperature, reasoning_temperature: reasoning_temperature, top_p: top_p, min_p: min_p,
                          presence_penalty: presence_penalty, repetition_penalty: repetition_penalty}
                         .compact.transform_values { |v| Float(v) }
@@ -108,7 +111,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                            'lower --context-size or pass --disable-draft'
     end
     @context_size = build.capacity
-    @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, ram_mib: budget, storage: storage,
+    @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, ram_mib: budget, storage: storage, spacing: spacing,
                                  images: @images, image_token: @image_token, share_drafter: build.share, build: build,
                                  gpu_sessions: gpu_sessions, graphics_queue: graphics_queue)
     @cache.allocate(@defaults)
