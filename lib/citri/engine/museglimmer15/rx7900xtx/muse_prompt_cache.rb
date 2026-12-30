@@ -142,6 +142,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def release_device
+      @image_closer&.kill&.join
+      @image_closer = nil
       @lifetime&.close
       @lifetime = nil
     end
@@ -219,6 +221,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # and with sharing the prefill workspaces') when needed. Refuses the
     # image when it cannot.
     def make_room(bytes)
+      close_images_later
       available = Compute.vram_available(@gpu_index)
       return if available >= bytes
       unless @region && !@released && available + @region.bytes >= bytes
@@ -231,6 +234,29 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @released = true
       @vram.wait { |now| now <= used - @region.bytes + VRAMCounter::SLACK }
       @before_encoder = @vram.used
+    end
+
+    # The encoder keeps its memory (1.7 GiB) for the images that follow one,
+    # and gives it up when none has come for this long (seconds).
+    IMAGES_IDLE = 120
+
+    def close_images_later
+      return if @image_closer&.alive?
+      images = @images
+      @image_closer = Thread.new do
+        wait = IMAGES_IDLE
+        loop do
+          sleep wait
+          # Nothing to do if restore_text has closed it.
+          break unless images.gpu_open?
+          wait = IMAGES_IDLE - images.idle
+          next if wait.positive?
+          wait = 1
+          @gpu.if_idle { images.close_gpu unless @released }
+        end
+      rescue StandardError => e
+        warn "closing the image encoder failed: #{e.full_message}"
+      end
     end
 
     # Before the text model runs again: the encoder closes and the region
