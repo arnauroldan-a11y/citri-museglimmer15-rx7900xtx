@@ -91,6 +91,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @model_id = model_id || @model.metadata.fetch('general.name', File.basename(model, '.gguf'))
     @draft = draft
     @vocab = Vocab.open(model)
+    @token_ids = TokenIds.new(@vocab)
     specials = Vocab.specials(@vocab)
     @special_sizes = specials.to_h { |id, text, _| [id, text.bytesize] }
     # Longest first, the order in which llama.cpp matches them.
@@ -200,6 +201,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
     sampling = MuseSampling.new(model: @model, draft: @draft, **@sampling_options.merge(request.sampling))
     conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), kwargs) if request.chat
+    sampling.keep_to(conversation.call_format, @token_ids) if conversation
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
     return Prepared.new(Vocab.tokens(@vocab, text), sampling, nil, {}) unless request.chat

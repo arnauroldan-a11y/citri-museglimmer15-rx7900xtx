@@ -350,7 +350,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       restore_text(timings)
       restore_drafter(boundary, timings) if @share_drafter
       rng = Random.new(seed)
-      token = sampling.sample(@target.step(ids.last), rng)
+      token = sampling.sample(@target.step(ids.last), rng) { @target.logits(0) }
       @drafter&.inject(boundary, 0, 1, defer: true)
       timings&.finish_prompt
       if @drafter
@@ -363,7 +363,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           yield token
           sampling = sampling.after_token(token)
           next unless i+1 < limit
-          token = sampling.sample(@target.step(token), rng)
+          token = sampling.sample(@target.step(token), rng) { @target.logits(0) }
           take_turns
         end
       end

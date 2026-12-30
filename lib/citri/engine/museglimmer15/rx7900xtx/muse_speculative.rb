@@ -170,7 +170,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         t = clock.call
         rows = v.verify([anchor]+ids, parents: parents)
         elapsed[:verify_run] += clock.call-t
-        path, next_id, sampling = DFlash2.follow(ids, parents, rows, sampling, rng)
+        path, next_id, sampling = DFlash2.follow(ids, parents, rows, sampling, rng) { |row| v.logits(row) }
         pace.add(path.size+1, ms) if ms
         v.commit([0]+path)
         good = path.size
