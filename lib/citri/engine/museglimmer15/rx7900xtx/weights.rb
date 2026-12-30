@@ -34,7 +34,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # Amortize parallel tile packing across a few MiB of input per read.
       weights_per_chunk = tile_words ? 4 * 1024**2 : 524288
       chunk = [1, weights_per_chunk / cols].max
-      align = tile_words == :strips ? 16 : 4
+      align = { strips: 16, dense: 32 }.fetch(tile_words, 4)
       chunk = [align, chunk / align * align].max if tile_words
       if expand && tile_words != :half_planes
         convert = decoder(tensor)
@@ -53,6 +53,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           status = row_strips(data, dest + start*strip_row_size(tensor), cols, count)
           raise RecodeError.new(io.path, tensor, 'its scales differ within 256 weights') if status == -2
           raise "invalid row strips for #{tensor.name}" unless status.zero?
+        elsif tile_words == :dense
+          status = iq_dense(GGUF::TYPES.index(tensor.type), data, dest + start*row_size(tensor), cols, count)
+          raise "invalid dense strips for #{tensor.name}" unless status.zero?
         elsif expand
           convert.call(data, floats, count * cols)
           ggml_fp32_to_fp16_row(floats, dest + start * cols * 2, count * cols)

@@ -115,7 +115,7 @@ void citri_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_ma
     c->shared_mask = shared_mask;
 }
 
-static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, int wave32) {
+static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, uint32_t wave_size) {
     if (c->pipeline_count == sizeof(c->pipelines)/sizeof(c->pipelines[0]) || count > 2) return VK_ERROR_TOO_MANY_OBJECTS;
     VkSpecializationMapEntry entries[4] = {{0,0,4},{1,4,4}};
     uint32_t data[4] = {0};
@@ -133,10 +133,10 @@ static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_
     if (rc != VK_SUCCESS) return rc;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-        .requiredSubgroupSize = 32};
+        .requiredSubgroupSize = wave_size};
     VkComputePipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .layout = c->layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .pNext = wave32 && c->wave32 ? &wave : NULL, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
+        .pNext = wave_size && c->wave32 ? &wave : NULL, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
     rc = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &pi, NULL, &c->pipelines[c->pipeline_count]);
     vkDestroyShaderModule(c->device, shader, NULL);
     if (rc == VK_SUCCESS) ++c->pipeline_count;
@@ -148,12 +148,16 @@ int citri_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t 
 }
 
 int citri_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
-    return add_pipeline(c, code, length, count, values, 1);
+    return add_pipeline(c, code, length, count, values, 32);
+}
+
+int citri_add_wave64_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
+    return add_pipeline(c, code, length, count, values, 64);
 }
 
 int citri_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave) {
     uint32_t size = c->wave32 ? 32 : 64;
-    return add_pipeline(c, code, length, single_wave ? 1 : 0, &size, 1);
+    return add_pipeline(c, code, length, single_wave ? 1 : 0, &size, 32);
 }
 
 int citri_add_kernel(Compute *c, const uint32_t *code, size_t length) {

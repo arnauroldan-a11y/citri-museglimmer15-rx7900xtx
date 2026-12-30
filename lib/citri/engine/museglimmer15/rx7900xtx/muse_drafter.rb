@@ -315,7 +315,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         # One kernel reads the head once for up to eight rows, as
         # verification does.
         params = [0, @quantized.fetch(y)+(first+1)*10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, rows]
-        kernel, group_rows = strips?(t) ? ['muse_rows8', 32] : ['muse_verify_rows8', 8]
+        kernel, group_rows = strips?(t) ? ['muse_rows8', 32] : dense?(t) ? ['muse_dense_plain8', 64] : ['muse_verify_rows8', 8]
         direct_variant(kernel, [projection_format(t), 0], params, @vocab/group_rows, 1)
         @rest_first = @dispatches.last if first.positive?
         lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }

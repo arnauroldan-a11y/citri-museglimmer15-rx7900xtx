@@ -19,6 +19,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     STRIP_FORMAT = 32 + 15
     # Formats whose blocks qwen4_backbone_wmma scales (prompt batches).
     BACKBONE_FORMATS = %w[Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }.freeze
+    # The importance-matrix formats, in the :dense layout (citri_iq_dense),
+    # which muse_dense reads with a row per lane. Their numbers are TILES' plus 64
+    # (DENSE_UNITS: ffn_down, a wave per slice of 64 rows' columns; or pairs
+    # of gate and up) or 128 (DENSE_PLAIN: eight waves share 64 rows), the cut
+    # each projection runs fastest with; compact_dot.glsl reads both numbers.
+    DENSE_TYPES = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS].freeze
+    DENSE_UNITS, DENSE_PLAIN = 64, 128
+    DENSE_UNITS_NAMES = %w[ffn_gate ffn_up ffn_down].freeze
+    def self.dense_format?(format) = format >= 32 + DENSE_UNITS
+    def self.dense_plain?(format) = format >= 32 + DENSE_PLAIN
+    # ffn_down's slices.
+    DENSE_SLICES = 9
     # llama.cpp normalizes the attention and FFN outputs with this epsilon.
     POST_NORM_EPS = 1e-8
     # Within a group, a layer's last norm unit also prepares the next layer's
@@ -96,7 +108,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8 muse_dense_units2 muse_dense_units4 muse_dense_units8 muse_dense_plain2 muse_dense_plain4 muse_dense_plain8 muse_dense_swiglu2 muse_dense_swiglu4 muse_dense_swiglu8 muse_dense_mixed2 muse_dense_mixed4 muse_dense_mixed8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -173,9 +185,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    def weight_layout(tensor) = strips?(tensor) ? :strips : super
-    def projection_format(tensor) = strips?(tensor) ? STRIP_FORMAT : super
+    def weight_layout(tensor) = strips?(tensor) ? :strips : dense?(tensor) ? :dense : super
+    def projection_format(tensor)
+      return STRIP_FORMAT if strips?(tensor)
+      return super unless dense?(tensor)
+      super + (DENSE_UNITS_NAMES.include?(tensor_role(tensor)) ? DENSE_UNITS : DENSE_PLAIN)
+    end
+
+    # A dense projection's kernel for `tokens` rows.
+    def dense_shader(first, second, tokens)
+      cut = second.zero? ? (MuseGlimmer.dense_plain?(first) ? 'plain' : 'units') : first == second ? 'swiglu' : 'mixed'
+      "muse_dense_#{cut}#{tokens}"
+    end
+
+    def dense_groups(rows, first, second, slices) = second.zero? ? rows/64*(MuseGlimmer.dense_plain?(first) ? 1 : slices) : rows/(first == second ? 32 : 64)
+
     def projection_shader(first, second)
+      return dense_shader(first, second, 1) if MuseGlimmer.dense_format?(first)
       return super unless first == STRIP_FORMAT
       raise 'gate and up need the same format' unless [0, first].include?(second)
       second.zero? ? 'muse_rows1' : 'muse_rows_swiglu1'
@@ -186,7 +212,46 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         raise ArgumentError, "#{@model.path} has Q4_K in only one of an FFN's gate and up, which share a kernel: it needs --disable-recode"
       end
       kernel, groups = super
+      groups = dense_groups(rows, first, second, dense_slices(cols)) if MuseGlimmer.dense_format?(first)
       [kernel, first == STRIP_FORMAT ? rows/32 : groups]
+    end
+
+    def tensor_role(t) = t.name.sub(/\Ablk\.\d+\./, '').delete_suffix('.weight')
+
+    # Whether a matrix is stored in :dense. Gate and up are, or neither.
+    def dense?(t)
+      return false if t.dims.size != 2
+      (@dense ||= {}.compare_by_identity).fetch(t) do
+        role = tensor_role(t)
+        other = { 'ffn_gate' => 'ffn_up', 'ffn_up' => 'ffn_gate' }[role]
+        @dense[t] = dense_matrix?(t) && (!other || dense_matrix?(weight_model(t).tensors.fetch(t.name.sub(role, other))))
+      end
+    end
+
+    def dense_matrix?(t)
+      cols, rows = t.dims
+      DENSE_TYPES.include?(t.type) && (cols % 256).zero? && (rows % 64).zero?
+    end
+
+    def dense_slices(cols) = [DENSE_SLICES, cols/256].min
+
+    # muse_dense_units' memory: a counter for each 64 rows, zero between runs,
+    # and then the slices' sums of eight tokens. A layer group's layers, whose
+    # ffn_downs never run at the same time, share it.
+    def dense_scratch(rows, slices)
+      (@dense_scratch ||= {})[[rows, slices]] ||= begin
+        @words = (@words + 15) & ~15
+        counters = rows/64
+        reserve((counters+15)/16*16 + counters*slices*64*8).tap { |at| @zero << [at, counters] }
+      end
+    end
+
+    def fused_projection(x, first, second: nil, residual: 0, extra: [])
+      t = first[1]
+      return super if second || !dense?(t) || MuseGlimmer.dense_plain?(projection_format(t))
+      cols, rows = t.dims
+      slices = dense_slices(cols)
+      super(x, first, residual: residual, extra: [0, 0, 1, dense_scratch(rows, slices), slices])
     end
 
     # The kernels read strips in vectors of four words.
@@ -195,7 +260,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super
     end
     WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
-    def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
+    def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : shader.start_with?('muse_dense_') ? :add_wave64_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
     def prompt_attention_kernel = 'muse_prompt_attention'
@@ -239,6 +304,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         raise ArgumentError, "prompt batches must be at most 16 tokens or a multiple of 128, not #{@batch}" unless (@batch % 128).zero? && (rows % 128).zero?
         return 'muse_matrix_int8'
       end
+      if MuseGlimmer.dense_format?(first)
+        return :verify if @batch.between?(2, 8) && args[7].zero? && rows_tokens
+        return :partial if @batch < 8
+        return (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 128).zero? ? 'muse_matrix_f16' : :tile
+      end
       # muse_verify_rows reads every compact format (gate and up sharing
       # one) for up to eight rows.
       if @batch.between?(2, 8) && first >= 32 && [0, first].include?(second) && (args[3] % 256).zero? &&
@@ -248,7 +318,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # Verification widths under eight read each weight once for all rows.
       return :partial if @batch < 8
       unless (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 64).zero? &&
-             BACKBONE_FORMATS.include?(first) && [0, first].include?(second)
+             BACKBONE_FORMATS.include?(first) && [0, *BACKBONE_FORMATS].include?(second)
         return :tile
       end
       # FP16 products of the weights expanded with their block scales
@@ -277,6 +347,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       first, second = @variants.key(kernel)
       rows = args[9]
       route = projection_route(first, second, args)
+      # The generic tiles' four rows a workgroup, whatever decode's kernel takes.
+      groups = rows/4 if MuseGlimmer.dense_format?(first)
       case route
       when :verify_f16
         params = args.dup
@@ -314,16 +386,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
-        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/64, @batch/tile]
+        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, shader == 'muse_matrix_f16' ? second : 0]), params.pack('L16'), rows/64, @batch/tile]
         @expanded_until = @prompt_dispatches.size
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
       end
       gate, up = @gate_up_rows.fetch(rows)
-      [[gate, args[4]], [up, args[5]]].each do |out, weight|
+      [[gate, args[4], first], [up, args[5], second]].each do |out, weight, format|
         params = args.dup
         params[2], params[4], params[5] = out, weight, 0
-        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/tile]
+        @prompt_dispatches << [prompt_kernel(shader, [format, 0]), params.pack('L16'), rows/tile, @batch/tile]
       end
       @expanded_until = @prompt_dispatches.size
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
@@ -348,6 +420,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       params = args.dup
       params[12] = @batch
       strips = first == STRIP_FORMAT
+      dense = MuseGlimmer.dense_format?(first)
       packed = @packed.fetch(args[1], 0)
       # Verification widths: muse_rows (muse_verify_rows for the other
       # formats) runs decode's arithmetic for the smallest of its token
@@ -357,6 +430,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # selects muse_verify_int8 throughout.
       rows_kernel = rows_tokens && "#{strips ? 'muse_rows' : 'muse_verify_rows'}#{'_swiglu' unless second.zero?}#{rows_tokens}"
       rows_groups = rows/(strips ? 32 : 8)
+      if dense
+        rows_kernel = dense_shader(first, second, rows_tokens)
+        rows_groups = dense_groups(rows, first, second, args[14])
+        packed |= second << 8 unless second == first
+      end
       if second.zero?
         params[10] = @peak_of.fetch(args[1], 0)
         if rows_kernel
@@ -387,8 +465,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # batch, or nil where muse_verify_int8 runs.
     def rows_tokens = @batch <= 8 && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0' ? [2, 4, 8].find { |t| t >= @batch } : nil
 
-    # For the verification widths, the quantized inputs that only strip
-    # projections read, each with the number of tokens whose activations lie
+    # For the verification widths, the quantized inputs that only strip and
+    # dense projections read, each with the number of tokens whose activations lie
     # together there (see muse_rows): the kernels load them in fewer, larger
     # pieces. They fit where the tokens' Q8 blocks would go.
     def packed_inputs
@@ -398,7 +476,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       readers.select do |qx, ops|
         size = @strides.fetch(qx)*@batch
         direct.none? { |word| word >= qx && word < qx+size } &&
-          ops.all? { |kernel, _, args| (key = @variants.key(kernel)) && key.first == STRIP_FORMAT && projection_route(*key, args) == :verify }
+          ops.all? { |kernel, _, args| (key = @variants.key(kernel)) && (key.first == STRIP_FORMAT || MuseGlimmer.dense_format?(key.first)) && projection_route(*key, args) == :verify }
       end.transform_values { rows_tokens || 16 }
     end
 

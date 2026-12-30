@@ -70,6 +70,15 @@ static VALUE strips(VALUE self, VALUE input, VALUE output, VALUE cols, VALUE row
     return INT2NUM(citri_row_strips(src, citri_buffer_output(output, product(blocks, 132)), c, r));
 }
 
+static VALUE iq_dense(VALUE self, VALUE format, VALUE input, VALUE output, VALUE cols, VALUE rows) {
+    enum ggml_type type = weight_type(format);
+    int c = NUM2INT(cols), r = NUM2INT(rows);
+    if (r < 0 || c <= 0 || c % 256 || r % 32) rb_raise(rb_eArgError, "invalid strip dimensions");
+    size_t bytes = product(row_bytes(type, c), r);
+    const void *src = citri_buffer_input(input, bytes);
+    return INT2NUM(citri_iq_dense(type, src, citri_buffer_output(output, bytes), c, r));
+}
+
 static VALUE map(VALUE self, VALUE fd, VALUE size) {
     size_t bytes = NUM2SIZET(size);
     void *p = citri_map_weights(NUM2INT(fd), bytes);
@@ -116,6 +125,7 @@ void citri_init_weights(VALUE citri) {
     rb_define_singleton_method(mod, "bf16_planes", bf16_planes, 3);
     rb_define_singleton_method(mod, "compact_tiles", compact, 5);
     rb_define_singleton_method(mod, "row_strips", strips, 4);
+    rb_define_singleton_method(mod, "iq_dense", iq_dense, 5);
     rb_define_singleton_method(mod, "map_weights", map, 2);
     rb_define_singleton_method(mod, "unmap_weights", unmap, 1);
     rb_define_singleton_method(mod, "gather_rows", gather, 9);

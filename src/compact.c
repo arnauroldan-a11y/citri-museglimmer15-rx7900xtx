@@ -177,3 +177,83 @@ int citri_row_strips(const uint8_t *src,uint32_t *dst,int cols,int rows) {
     }
     return mixed ? -2 : 0;
 }
+
+// Words that a super-block (256 weights) of an importance-matrix format takes
+// in citri_iq_dense, times two (its FP16 scale takes half a word); 0: not one.
+static int iq_row_halfwords(int type) {
+    switch (type) {
+    case GGML_TYPE_IQ2_XXS: return 33;
+    case GGML_TYPE_IQ2_XS: return 37;
+    case GGML_TYPE_IQ2_S: return 41;
+    case GGML_TYPE_IQ3_XXS: return 49;
+    case GGML_TYPE_IQ3_S: return 55;
+    case GGML_TYPE_IQ4_XS: return 68;
+    default: return 0;
+    }
+}
+
+static void put_bits(uint32_t *w, int at, int n, uint32_t v) {
+    w[at/32]|=v<<(at%32);
+    if (at%32+n>32) w[at/32+1]|=v>>(32-at%32);
+}
+
+// The matrix in the order that costs muse_dense the fewest operations: strips
+// of 32 rows side by side and, for each 256 columns of a strip, the rows' code
+// words four at a time (row 0's words 0..3, row 1's, ...; two at the end, if
+// they are not a multiple of four), then the rows' scales, then their FP16
+// scales. It keeps the GGUF's bits, no more and no fewer; a row's code words are
+//   IQ3_S    18 words: 64 indices of 9 bits in a row; 8 of signs, a bit per weight
+//   IQ3_XXS  16 words of 8-bit indices; 8 of four 7-bit signs and a 4-bit scale (GGUF's)
+//   IQ2_XXS  8 words of indices; 8 as IQ3_XXS's
+//   IQ2_XS   16 words of GGUF's 16-bit codes (9 of index, 7 of signs)
+//   IQ2_S    10 words: 32 indices of 10 bits in a row; 8 of signs
+//   IQ4_XS   32 words: word 8j+b has columns 32b+4j..32b+4j+3 in its low
+//            nibbles and the 16 columns after them in its high ones
+// and its scales one word (IQ3_S), two (IQ2_XS, IQ2_S) or IQ4_XS's eight
+// metadata bytes, which include the FP16 scale.
+int citri_iq_dense(int type,const uint8_t *src,uint32_t *dst,int cols,int rows) {
+    int half=iq_row_halfwords(type);
+    if (!half) return -1;
+    if (cols%256 || rows%32) return -1;
+    int groups=cols/256;
+    size_t size=ggml_type_size(type), group_words=(size_t)half*16;
+    #pragma omp parallel for num_threads(4) schedule(static)
+    for (int strip=0;strip<rows/32;strip++)
+        for (int r=0;r<32;r++) for (int g=0;g<groups;g++) {
+            const uint8_t *b=src+(((size_t)strip*32+r)*groups+g)*size;
+            uint32_t *out=dst+(strip*(size_t)groups+g)*group_words;
+            uint32_t c[32]={0}, scales[2]={0};
+            int n=0, words=0;
+            switch (type) {
+            case GGML_TYPE_IQ3_S:
+                for (int i=0;i<64;i++) put_bits(c,9*i,9,b[2+i]|(uint32_t)((b[66+i/8]>>(i%8))&1)<<8);
+                memcpy(c+18,b+74,32);
+                memcpy(scales,b+106,4);
+                n=26; words=1;
+                break;
+            case GGML_TYPE_IQ3_XXS: memcpy(c,b+2,96); n=24; break;
+            case GGML_TYPE_IQ2_XXS:
+                for (int k=0;k<8;k++) { memcpy(c+k,b+2+8*k,4); memcpy(c+8+k,b+6+8*k,4); }
+                n=16;
+                break;
+            case GGML_TYPE_IQ2_XS: memcpy(c,b+2,64); memcpy(scales,b+66,8); n=16; words=2; break;
+            case GGML_TYPE_IQ2_S:
+                for (int i=0;i<32;i++) put_bits(c,10*i,10,b[2+i]|(uint32_t)((b[66+i/4]>>(2*(i%4)))&3)<<8);
+                memcpy(c+10,b+34,32);
+                memcpy(scales,b+74,8);
+                n=18; words=2;
+                break;
+            default:
+                for (int l=0;l<8;l++) for (int j=0;j<4;j++) c[8*j+l]=word(b+8+16*l+4*j);
+                memcpy(scales,b,8);
+                n=32; words=2;
+            }
+            for (int q=0;q<n/4;q++) memcpy(out+128*q+4*r,c+4*q,16);
+            out+=n/4*128;
+            if (n%4) { memcpy(out+2*r,c+n/4*4,8); out+=64; }
+            memcpy(out+words*r,scales,4*words);
+            out+=32*words;
+            if (type!=GGML_TYPE_IQ4_XS) memcpy((uint8_t *)out+2*r,b,2);
+        }
+    return 0;
+}

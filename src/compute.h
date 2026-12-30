@@ -21,6 +21,7 @@ void citri_free(Compute *c);
 void citri_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_mask);
 int citri_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
 int citri_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
+int citri_add_wave64_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
 int citri_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave);
 int citri_add_kernel(Compute *c, const uint32_t *code, size_t length);
 int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, int graphics_queue, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes);

@@ -49,6 +49,53 @@ class NativeTest < Minitest::Test
     end
   end
 
+  # The importance-matrix formats keep the GGUF's bits in :dense.
+  def test_dense_strips_hold_the_weights
+    weights = Citri::Engine::MuseGlimmer15::RX7900XTX::Weights
+    types = Citri::Engine::MuseGlimmer15::RX7900XTX::GGUF::TYPES
+    random = Random.new(31)
+    cols, rows, groups = 512, 64, 2
+    # Bytes of a block; code words of a row's 256 columns, scale words after them.
+    { 'IQ2_XXS' => [66, 16, 0], 'IQ2_XS' => [74, 16, 2], 'IQ2_S' => [82, 18, 2], 'IQ3_XXS' => [98, 24, 0], 'IQ3_S' => [110, 26, 1],
+      'IQ4_XS' => [136, 32, 2] }.each do |name, (size, codes, scales)|
+      type = types.index(name)
+      source = random.bytes(rows*groups*size)
+      group_words = size*8
+      dense = "\0"*(rows/32*groups*group_words*4)
+      assert_equal 0, weights.iq_dense(type, source, dense, cols, rows)
+      words = dense.unpack('L<*')
+      rows.times do |r|
+        groups.times do |g|
+          block = source.byteslice((r*groups+g)*size, size)
+          base, lane = (r/32*groups+g)*group_words, r%32
+          c = Array.new(codes) { |i| i < codes/4*4 ? words[base+i/4*128+4*lane+i%4] : words[base+codes/4*128+2*lane+i%4] }
+          after = base+codes*32
+          bits = ->(from, n) { (0...n).sum { |k| c[(from+k)/32][(from+k)%32] << k } }
+          s = Array.new(scales) { |i| words[after+scales*lane+i] }
+          half = words[after+scales*32+lane/2].to_i >> 16*(lane%2) & 0xffff
+          byte = block.bytes
+          case name
+          when 'IQ3_S'
+            assert_equal((0...64).map { |i| byte[2+i] | byte[66+i/8][i%8] << 8 }, (0...64).map { |i| bits.(9*i, 9) })
+            assert_equal block[74, 36], (c[18, 8]+s).pack('L<*')
+          when 'IQ2_S'
+            assert_equal((0...32).map { |i| byte[2+i] | (byte[66+i/4] >> 2*(i%4) & 3) << 8 }, (0...32).map { |i| bits.(10*i, 10) })
+            assert_equal block[34, 32]+block[74, 8], (c[10, 8]+s).pack('L<*')
+          when 'IQ2_XS' then assert_equal block[2, 72], (c+s).pack('L<*')
+          when 'IQ3_XXS' then assert_equal block[2, 96], c.pack('L<*')
+          when 'IQ2_XXS' then assert_equal block[2, 64], (0...8).flat_map { |k| [c[k], c[8+k]] }.pack('L<*')
+          when 'IQ4_XS'
+            assert_equal block[0, 8], s.pack('L<*')
+            assert_equal block[8, 128], (0...8).flat_map { |b| (0...4).map { |j| c[8*j+b] } }.pack('L<*')
+          end
+          assert_equal block[0, 2].unpack1('S<'), half, name if name != 'IQ4_XS'
+        end
+      end
+      [8, types.index('Q4_K')].each { |other| assert_equal(-1, weights.iq_dense(other, "\0"*(272*32), "\0"*(272*32), 256, 32)) }
+    end
+    assert_raises(ArgumentError) { weights.iq_dense(21, "\0"*(110*16), "\0"*(110*16), 256, 16) }
+  end
+
   def test_mapping_views_track_bounds_and_lifetime
     Tempfile.create('citri-weights') do |f|
       f.write('01234567')
