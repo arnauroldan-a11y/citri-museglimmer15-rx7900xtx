@@ -12,7 +12,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   class MuseVerifierGraph < MuseGlimmer
     WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 16=>20}.freeze
     # Smaller prompt-batch tails recorded in the backbone; the head graph has 16 rows.
-    TAIL_MODES = {128=>26, 256=>27, 384=>28}.freeze
+    TAIL_MODES = {64=>6, 128=>26, 192=>7, 256=>27, 320=>8, 384=>28, 448=>9}.freeze
+
+    # Compact weights use 128-token tiles. Only strip projections can
+    # handle a half tile without falling back to the generic kernel.
+    def tail_widths
+      widths = TAIL_MODES.keys
+      strip_projections? ? widths : widths.select { |w| (w % 128).zero? }
+    end
+
     # Moves the accepted rows of a verification that branched (muse_move_rows).
     MOVE_MODE = 5
     attr_reader :tap
@@ -49,6 +57,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     private
+
+    def strip_projections?
+      @variants.each_key.all? { |first, _| first == STRIP_FORMAT }
+    end
+
+    def prefill_attention_variant(ring, repeat)
+      tuning = PREFILL_WAVES[@batch]
+      return unless tuning && strip_projections?
+      waves = ring.zero? ? tuning.full : tuning.sliding
+      # Each workgroup must stay within one KV head.
+      return unless (repeat % waves).zero?
+      kernel = ring.zero? ? "muse_prompt_attention_kv#{waves}" : "muse_prompt_attention#{waves}"
+      [kernel, waves]
+    end
 
     def projection_route(...)
       super.tap { |route| @tiled = true if @batch == 16 && route == :tile }
@@ -156,7 +178,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       prefill_first = @last_prompt_span.first
       main = [@prompt_base, @prompt_params, @prompt_dispatches]
       @tails = {}
-      TAIL_MODES.each_key do |width|
+      tail_widths.each do |width|
         next if width >= widest
         @batch = width
         super
@@ -277,6 +299,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @active, @rows, @candidates, @batch, @device = active, rows, candidates, batch, device
       @width = model.metadata.fetch('muse-glimmer.embedding_length')
       @capacity = capacity
+      # Every layer group must have recorded the selected mode.
+      @tail_widths = active[0...-1].map { |g, _, _| g.tail_widths }.reduce(:&) || []
       @chain = active.map { |_, ctx, _| ctx }
       @taps = active.filter_map { |g, ctx, _| [ctx, g.tap] if g.tap }
       raise 'expected five feature taps or none' unless @taps.empty? || @taps.size == 5
@@ -371,7 +395,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         n = [rest, batched ? @batch : short].min
         slice = ids.slice(offset, n)
         if batched
-          width = tails && MuseVerifierGraph::TAIL_MODES.keys.find { |w| n <= w && w < @batch }
+          width = tails && @tail_widths.find { |w| n <= w && w < @batch }
           forward(slice, width ? MuseVerifierGraph::TAIL_MODES.fetch(width) : 1, false, pad: width || @batch)
         else
           width = n > 8 ? 16 : n

@@ -9,7 +9,7 @@
 #extension GL_EXT_control_flow_attributes : require
 // Prompt attention with matrix cores, computed transposed so that the
 // softmax stays in registers. Each wave32 takes one query head and sixteen
-// prompt tokens, and the waves of a workgroup share each chunk of 32 keys
+// prompt tokens, and the waves of a workgroup share each chunk of 32 or 64 keys
 // and values staged as FP16. Scores are S^T = K Q^T: K tiles are the A
 // operand and Q^T, the B operand, stays in registers. In RDNA3's wave32
 // layout a lane then holds one token's scores for eight keys, and lane^16
@@ -49,7 +49,13 @@ layout(binding=0,std430) readonly buffer HalfArena { float16_t halves[]; };
 // ahead of its position in the text, which is then the word at rope.
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal,rope,seen; } p;
 #define DIM 128
+// The split boundaries and online softmax always advance in units of
+// 32. A 16-wave group can stage two such units with one load per lane.
+#if defined(PREFILL_KV) && WAVES == 16
+#define KEYS 64
+#else
 #define KEYS 32
+#endif
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 // Keys key-major ([key][channel]); values channel-major ([channel][key]),
 // as FP16 pairs in words. Both are row-major A operands, with rows padded
@@ -89,25 +95,29 @@ bool visible(uint slot,uint pos) {
 }
 
 #ifdef FULL_CACHE
-#if WAVES != 8
+#if !defined(PREFILL_KV) && WAVES != 8
 #error a full cache takes one thread per key and group, for K and V
 #endif
-// Full caches: one thread per key and group of 32 channels, for K (the first
-// four waves) and for V. A group is an FP16 scale and offset, then eight
+// Each key takes four lanes for K and four for V. In four-wave
+// prefill each lane handles both, with a separate set of codes for V. A group is an FP16 scale and offset, then eight
 // 4-bit codes per word. Unwritten slots, which no row sees, read the last one.
-void fetch(uint slot0,uint kvhead,out uint raw[5]) {
-    uint i=gl_LocalInvocationIndex, b=i%128;
-    uint key=i<128 ? b/4 : 2*(b/8)+b%2, part=i<128 ? b%4 : (b/2)%4;
-    uint at=(i<128 ? p.k : p.v)+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
+void fetch(uint slot0,uint kvhead,uint i,out uint raw[5]) {
+    uint b=i%(4*KEYS);
+    uint key=i<4*KEYS ? b/4 : 2*(b/8)+b%2, part=i<4*KEYS ? b%4 : (b/2)%4;
+    uint at=(i<4*KEYS ? p.k : p.v)+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
     [[unroll]] for(uint j=0;j<5;j++) raw[j]=w[at+j];
 }
 // K's threads write sixteen words. V^T holds each channel's pair of keys as
 // one word: the pair's two threads swap halves and write sixteen channels each.
 // Streams one code word at a time so no x[16] array stays live in registers.
-void stage(uint raw[5],uint values_at) {
-    uint b=gl_LocalInvocationIndex%128;
+void stage(uint raw[5],uint values_at,uint i) {
+    uint b=i%(4*KEYS);
     vec2 factors=unpackHalf2x16(raw[0]);
+#ifdef PREFILL_KV
+    if(i<4*KEYS) {
+#else
     if(gl_SubgroupID<4) {
+#endif
         uint at=(b/4)*KEY_STRIDE+(b%4)*16;
         [[unroll]] for(uint g=0;g<4;g++) {
             uint even=raw[1+g]&0x0f0f0f0fu, odd=(raw[1+g]>>4)&0x0f0f0f0fu;
@@ -181,7 +191,7 @@ void main() {
     for(uint r=0;r<span;r++) { uint at=w[p.pos+min(token0+r,p.batch-1)]; top=max(top,at); bottom=min(bottom,at); }
     // split 0: divide the written slots evenly among the splits, in whole
     // chunks, as op 13 does when it merges them.
-    uint size=p.split!=0 ? p.split : ((last_slot+p.splits)/p.splits+KEYS-1)/KEYS*KEYS;
+    uint size=p.split!=0 ? p.split : ((last_slot+p.splits)/p.splits+31)/32*32;
     uint begin=split*size, end=min(begin+size,last_slot+1);
     if(p.ring==0 && p.noncausal==0) end=min(end,top+1);
     if(begin>=end) return;
@@ -222,7 +232,7 @@ void main() {
     uint stride=p.heads*p.splits*(DIM+2), row=p.partial+(token0+column-p.first)*stride;
     uint chunks=(end-begin+KEYS-1)/KEYS;
     uint codes[5];
-    fetch(begin,kvhead,codes);
+    fetch(begin,kvhead,gl_LocalInvocationIndex,codes);
     // Step n scores chunk n and sums chunk n-1. All waves pass the same
     // barriers. `held` is a wave's large state in either role, in the same
     // registers: the queries (sixteen B operands) or the accumulators.
@@ -241,7 +251,7 @@ void main() {
     for(uint step=0;step<=chunks;step++) {
         uint buf=step%2, before=1-buf, chunk=begin+step*KEYS;
         barrier();
-        if(step<chunks) { stage(codes,VALUES+buf*VALUE_WORDS); fetch(chunk+KEYS,kvhead,codes); }
+        if(step<chunks) { stage(codes,VALUES+buf*VALUE_WORDS,gl_LocalInvocationIndex); fetch(chunk+KEYS,kvhead,gl_LocalInvocationIndex,codes); }
         barrier();
         if(scores) {
             if(step==chunks) continue;
@@ -338,11 +348,16 @@ void main() {
     MAT(float,gl_MatrixUseAccumulator) acc[8];
     [[unroll]] for(uint d=0;d<8;d++) acc[d]=MAT(float,gl_MatrixUseAccumulator)(0.0);
 #ifdef FULL_CACHE
+#if WAVES == 4
+    uint vcodes[5];
+    fetch(begin,kvhead,gl_LocalInvocationIndex+128,vcodes);
+#endif
     // Each chunk's codes load beside the matrices of the chunk before it.
     uint codes[5];
-    fetch(begin,kvhead,codes);
+    fetch(begin,kvhead,gl_LocalInvocationIndex,codes);
 #endif
     for(uint chunk=begin;chunk<end;chunk+=KEYS) {
+#ifndef FULL_CACHE
         // Skip ring chunks outside every row's window. Rows see positions
         // in (bottom - window, top]; the result is the same for all lanes.
         if(p.ring!=0) {
@@ -358,70 +373,85 @@ void main() {
             }
             if(!any) continue;
         }
+#endif
         barrier();
 #ifdef FULL_CACHE
-        stage(codes,VALUES);
-        fetch(chunk+KEYS,kvhead,codes);
+        stage(codes,VALUES,gl_LocalInvocationIndex);
+#if WAVES == 4
+        stage(vcodes,VALUES,gl_LocalInvocationIndex+128);
+        fetch(chunk+KEYS,kvhead,gl_LocalInvocationIndex+128,vcodes);
+#endif
+        fetch(chunk+KEYS,kvhead,gl_LocalInvocationIndex,codes);
 #else
         copy_ring(chunk,kvhead);
 #endif
         barrier();
-        // S^T for two 16-key tiles: rows are keys, columns tokens.
-        MAT(float,gl_MatrixUseAccumulator) s[2];
-        [[unroll]] for(uint t=0;t<2;t++) {
-            s[t]=MAT(float,gl_MatrixUseAccumulator)(0.0);
-            [[unroll]] for(uint d=0;d<8;d++) {
-                MAT(float16_t,gl_MatrixUseA) a;
-                coopMatLoad(a,staged,16*t*KEY_STRIDE+8*d,KEY_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
-                s[t]=coopMatMulAdd(a,query[d],s[t]);
-            }
-        }
-        // Element i of tile t is key 16t+2i+half_row of this lane's token.
-        // Every row sees all of a chunk that ends at or before the first
-        // row's position and, in a ring, starts within the last row's window.
-        float local=-1.0/0.0;
-        bool whole=chunk+KEYS-1<=last_slot && p.noncausal==0;
-        if(whole) {
-            uint lo=position_of(chunk), hi=position_of(chunk+KEYS-1);
-            whole=hi>=lo && hi<=bottom && (p.ring==0 || top-lo<p.window);
-        }
-        if(whole) {
-            [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
-                s[t][i]*=scale;
-                local=max(local,s[t][i]);
-            }
-        } else {
-            [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
-                float x=visible(chunk+16*t+2*i+half_row,token_pos) ? s[t][i]*scale : -1.0/0.0;
-                s[t][i]=x;
-                local=max(local,x);
-            }
-        }
-        float next=max(mx,max(local,subgroupShuffleXor(local,16)));
-        float factor=mx==-1.0/0.0 ? 0.0 : exp(mx-next);
-        // Hidden keys score -inf, whose factor is 0, also if all of them are.
-        float total=0, top_score=next==-1.0/0.0 ? 0.0 : next;
-        MAT(float16_t,gl_MatrixUseB) pt[2];
-        [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
-            float f=exp(s[t][i]-top_score);
-            total+=f;
-            float other=subgroupShuffleXor(f,16);
-            // Elements 2i and 2i+1 share a register: insert them as a pair,
-            // or ACO keeps sixteen more registers live, too many for six waves.
-            f16vec2 two=unpackFloat2x16(packFloat2x16(f16vec2(half_row==0 ? f : other,half_row==0 ? other : f)));
-            pt[t][2*i]=two.x;
-            pt[t][2*i+1]=two.y;
-        }
-        sum=sum*factor+total+subgroupShuffleXor(total,16);
-        mx=next;
-        // O^T += V^T P^T: each lane's accumulators belong to its token.
-        // Most chunks raise no token's maximum.
-        if(!subgroupAll(factor==1.0)) [[unroll]] for(uint d=0;d<8;d++) acc[d]=acc[d]*factor;
-        [[unroll]] for(uint d=0;d<8;d++) {
+        // A split may end halfway through a staged block. Never
+        // include the first 32 keys of the following split.
+#if KEYS == 64
+        for(uint start=chunk;start<min(chunk+KEYS,end);start+=32) {
+            uint offset=start-chunk;
+#else
+        {
+            uint start=chunk, offset=0;
+#endif
+            // S^T for two 16-key tiles: rows are keys, columns tokens.
+            MAT(float,gl_MatrixUseAccumulator) s[2];
             [[unroll]] for(uint t=0;t<2;t++) {
-                MAT(float16_t,gl_MatrixUseA) a;
-                coopMatLoad(a,staged,VALUES+16*d*VALUE_STRIDE+8*t,VALUE_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
-                acc[d]=coopMatMulAdd(a,pt[t],acc[d]);
+                s[t]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+                [[unroll]] for(uint d=0;d<8;d++) {
+                    MAT(float16_t,gl_MatrixUseA) a;
+                    coopMatLoad(a,staged,(offset+16*t)*KEY_STRIDE+8*d,KEY_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                    s[t]=coopMatMulAdd(a,query[d],s[t]);
+                }
+            }
+            // Element i of tile t is key 16t+2i+half_row of this lane's token.
+            // Every row sees all of a chunk that ends at or before the first
+            // row's position and, in a ring, starts within the last row's window.
+            float local=-1.0/0.0;
+            bool whole=start+32-1<=last_slot && p.noncausal==0;
+            if(whole) {
+                uint lo=position_of(start), hi=position_of(start+32-1);
+                whole=hi>=lo && hi<=bottom && (p.ring==0 || top-lo<p.window);
+            }
+            if(whole) {
+                [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
+                    s[t][i]*=scale;
+                    local=max(local,s[t][i]);
+                }
+            } else {
+                [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
+                    float x=visible(start+16*t+2*i+half_row,token_pos) ? s[t][i]*scale : -1.0/0.0;
+                    s[t][i]=x;
+                    local=max(local,x);
+                }
+            }
+            float next=max(mx,max(local,subgroupShuffleXor(local,16)));
+            float factor=mx==-1.0/0.0 ? 0.0 : exp(mx-next);
+            // Hidden keys score -inf, whose factor is 0, also if all of them are.
+            float total=0, top_score=next==-1.0/0.0 ? 0.0 : next;
+            MAT(float16_t,gl_MatrixUseB) pt[2];
+            [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
+                float f=exp(s[t][i]-top_score);
+                total+=f;
+                float other=subgroupShuffleXor(f,16);
+                // Elements 2i and 2i+1 share a register: insert them as a pair,
+                // or ACO keeps sixteen more registers live, too many for six waves.
+                f16vec2 two=unpackFloat2x16(packFloat2x16(f16vec2(half_row==0 ? f : other,half_row==0 ? other : f)));
+                pt[t][2*i]=two.x;
+                pt[t][2*i+1]=two.y;
+            }
+            sum=sum*factor+total+subgroupShuffleXor(total,16);
+            mx=next;
+            // O^T += V^T P^T: each lane's accumulators belong to its token.
+            // Most chunks raise no token's maximum.
+            if(!subgroupAll(factor==1.0)) [[unroll]] for(uint d=0;d<8;d++) acc[d]=acc[d]*factor;
+            [[unroll]] for(uint d=0;d<8;d++) {
+                [[unroll]] for(uint t=0;t<2;t++) {
+                    MAT(float16_t,gl_MatrixUseA) a;
+                    coopMatLoad(a,staged,VALUES+offset/2+16*d*VALUE_STRIDE+8*t,VALUE_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                    acc[d]=coopMatMulAdd(a,pt[t],acc[d]);
+                }
             }
         }
     }

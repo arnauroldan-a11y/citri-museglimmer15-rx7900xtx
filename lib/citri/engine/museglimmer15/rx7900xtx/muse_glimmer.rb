@@ -108,7 +108,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8 muse_dense_units2 muse_dense_units4 muse_dense_units8 muse_dense_plain2 muse_dense_plain4 muse_dense_plain8 muse_dense_swiglu2 muse_dense_swiglu4 muse_dense_swiglu8 muse_dense_mixed2 muse_dense_mixed4 muse_dense_mixed8].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_int8_small muse_matrix_swiglu_small muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8 muse_dense_units2 muse_dense_units4 muse_dense_units8 muse_dense_plain2 muse_dense_plain4 muse_dense_plain8 muse_dense_swiglu2 muse_dense_swiglu4 muse_dense_swiglu8 muse_dense_mixed2 muse_dense_mixed4 muse_dense_mixed8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -259,9 +259,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
       super
     end
-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_int8_small muse_matrix_swiglu_small muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention2 muse_prompt_attention_kv4 muse_prompt_attention_kv8 muse_prompt_attention_kv16] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : shader.start_with?('muse_dense_') ? :add_wave64_variant : super
+    # Wave32 subgroups per workgroup, indexed by padded INT8 panel width.
+    # Matrix variants cover 32x32 or 64x64. Fused SwiGLU always covers
+    # 64 tokens. Full attention stages 64 keys at 16 waves, else 32.
+    PrefillWaves = Data.define(:matrix, :swiglu, :sliding, :full)
+    PREFILL_WAVES = {
+       64 => PrefillWaves.new(1, 2, 2,  4),
+      128 => PrefillWaves.new(1, 2, 2,  8),
+      192 => PrefillWaves.new(1, 4, 2,  4),
+      256 => PrefillWaves.new(2, 4, 2, 16),
+      320 => PrefillWaves.new(2, 4, 4,  8),
+      384 => PrefillWaves.new(2, 4, 4,  8),
+      448 => PrefillWaves.new(2, 4, 4, 16),
+      512 => PrefillWaves.new(2, 4, 4, 16)
+    }.freeze
+
     # Matrix prompt attention stages each K/V chunk for this many query heads.
+    def prefill_attention_variant(ring, repeat) = nil
     def prompt_attention_waves = 8
     def prompt_attention_kernel = 'muse_prompt_attention'
     def noncausal? = false
@@ -288,7 +304,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # A projection's path in prompt schedules: :verify_f16, :verify
     # (schedule_verify_projection), :partial, :tile (the generic tiles), or
-    # the matrix shader of 128-token panels. prepare_prompt_workspace reserves
+    # the matrix shader for prompt panels. prepare_prompt_workspace reserves
     # the buffers of the path that schedule_projection takes.
     def projection_route(first, second, args)
       rows = args[9]
@@ -301,7 +317,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if first == STRIP_FORMAT
         raise 'gate and up need the same format' unless [0, first].include?(second)
         return :verify if @batch.between?(2, 16)
-        raise ArgumentError, "prompt batches must be at most 16 tokens or a multiple of 128, not #{@batch}" unless (@batch % 128).zero? && (rows % 128).zero?
+        raise ArgumentError, "strip projections need multiples of 64 tokens and 128 rows" unless (@batch % 64).zero? && (rows % 128).zero?
         return 'muse_matrix_int8'
       end
       if MuseGlimmer.dense_format?(first)
@@ -340,7 +356,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       stats_op if stats_op && stats_op[2][0] == 26 && stats_op[2][2..5].all?(&:zero?)
     end
 
-    # Projections of 128-token panels use matrix cores (int8 for Q4_K with
+    # Projections of prompt panels use matrix cores (int8 for Q4_K with
     # one scale per super-block, else FP16). Gate and up run as two products
     # whose rows are then combined.
     def schedule_projection(kernel, groups, args)
@@ -364,16 +380,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       when :tile then return super
       end
       shader = route
-      matrix = prompt_kernel(shader, [first, 0])
+      # Give short batches more workgroups. The fused kernel needs two
+      # waves even on the smallest panel to produce 32 rows of statistics.
+      tuning = PREFILL_WAVES[@batch] if shader == 'muse_matrix_int8'
+      small = tuning&.matrix == 1
+      matrix_shader = small ? 'muse_matrix_int8_small' : shader
       op_args = args
       if shader == 'muse_matrix_f16'
         args = args.dup
         args[0] = expanded_codes(args[1], args[3])
       end
-      # Rows and tokens of a workgroup (the fused kernels write 64 rows).
-      tile = shader == 'muse_matrix_int8' ? 64 : 128
+      # Unfused workgroups cover a square tile.
+      tile = shader == 'muse_matrix_int8' ? (small ? 32 : 64) : 128
       if second.zero?
-        @prompt_dispatches << [matrix, args.pack('L16'), rows/tile, @batch/tile]
+        @prompt_dispatches << [prompt_kernel(matrix_shader, [first, 0]), args.pack('L16'), rows/tile, @batch/tile]
         @expanded_until = @prompt_dispatches.size
         return
       end
@@ -386,7 +406,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
-        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, shader == 'muse_matrix_f16' ? second : 0]), params.pack('L16'), rows/64, @batch/tile]
+        fused = SWIGLU_KERNELS.fetch(shader)
+        small_fused = tuning&.swiglu == 2
+        fused = 'muse_matrix_swiglu_small' if small_fused
+        formats = [first, shader == 'muse_matrix_f16' ? second : 0]
+        block = small_fused ? 32 : 64
+        tokens = shader == 'muse_matrix_int8' ? 64 : 128
+        @prompt_dispatches << [prompt_kernel(fused, formats), params.pack('L16'), rows/block, @batch/tokens]
         @expanded_until = @prompt_dispatches.size
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
@@ -395,7 +421,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [[gate, args[4], first], [up, args[5], second]].each do |out, weight, format|
         params = args.dup
         params[2], params[4], params[5] = out, weight, 0
-        @prompt_dispatches << [prompt_kernel(shader, [format, 0]), params.pack('L16'), rows/tile, @batch/tile]
+        @prompt_dispatches << [prompt_kernel(matrix_shader, [format, 0]), params.pack('L16'), rows/tile, @batch/tile]
       end
       @expanded_until = @prompt_dispatches.size
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
@@ -614,6 +640,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                  elsif @batch <= 16 then 'muse_prompt_attention_full_short'
                  else 'muse_prompt_attention_full'
                  end
+        waves = prompt_attention_waves
+        variant = prefill_attention_variant(ring, repeat)
+        kernel, waves = variant if variant
         kernel = prompt_kernel(kernel, [0, 0])
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
@@ -627,7 +656,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           count = [slots, @batch-first].min
           params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0, *branch_words]
           # Up to eight tokens, a wave covers two query heads.
-          head_groups = heads_total/prompt_attention_waves/(@batch <= 8 ? 2 : 1)
+          head_groups = heads_total/waves/(@batch <= 8 ? 2 : 1)
           @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, head_groups], (count+15)/16]
           # Op 31 merges a head's few splits in one workgroup. Short batches
           # (verification, the drafter) split 16 ways and keep op 13.

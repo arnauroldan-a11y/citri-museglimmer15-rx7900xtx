@@ -49,6 +49,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       key = @prompt_kernels.key(kernel)
       name = key&.first || (scalar ? KERNELS.fetch(kernel, 'projection') : "kernel #{kernel}")
+      name = name.delete_suffix('_small') if name.start_with?('muse_matrix_')
       if scalar && kernel.zero?
         name = "op #{words.first}"
       elsif name == 'decode_muse_prompt' && key[1] && key[1][0] > 0
@@ -180,8 +181,8 @@ def components(mode)
      ['ffn_down', [m['ffn_down']], %w[ffn_down]],
      ['Q, K, V, gate', %w[attn_q attn_k attn_v attn_gate].map(&m), %w[attn_q attn_k attn_v attn_gate]],
      ['attn_output', [m['attn_output']], %w[attn_output]],
-     ['full attention (13 layers)', ['muse_prompt_attention_full']],
-     ['sliding attention (39 layers)', ['muse_prompt_attention']],
+     ['full attention (13 layers)', %w[muse_prompt_attention_full muse_prompt_attention_kv4 muse_prompt_attention_kv8 muse_prompt_attention_kv16]],
+     ['sliding attention (39 layers)', %w[muse_prompt_attention muse_prompt_attention2 muse_prompt_attention4]],
      ['attention merge (op 31)', ['op 31']],
      ['norms and quantization (ops 26, 30, 27)', ['op 26', 'op 30', 'op 27']],
      ['prepare_prompt', ['prepare_prompt']],
