@@ -437,6 +437,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rows
     end
 
+    # The logits of all tokens (FP32) in a row of the last step or verify,
+    # until the next run.
+    def logits(row)
+      graph, ctx, = @active.last
+      graph.logits(ctx, row)
+    end
+
     # Keeps the last verification's first count rows, or the rows of an array,
     # which starts with the anchor's and follows a branch. Those rows' K/V and
     # features then lie as a run of theirs alone would have left them.
