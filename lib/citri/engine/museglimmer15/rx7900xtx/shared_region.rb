@@ -33,14 +33,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    # slots: whether the sessions' memory is in SessionSlots, not here.
-    def initialize(verifiers, drafter, slots: false)
+    # elsewhere: the words first...last of the drafter's arena that are not here
+    # but in SessionSlots or SharedRanges.
+    def initialize(verifiers, drafter, elsewhere: [])
       @verifiers, @drafter = verifiers, drafter
-      @drafter_ranges = [[0, drafter.arena_bytes]]
-      if slots
-        first, last = drafter.session_span.map { |word| word*4 }
-        @drafter_ranges = [[0, first], [last, drafter.arena_bytes-last]].reject { |_, length| length.zero? }
-      end
+      cuts = [0, *elsewhere.sort.flatten.map { |word| word*4 }, drafter.arena_bytes]
+      @drafter_ranges = cuts.each_slice(2).filter_map { |start, stop| [start, stop-start] if stop > start }
       verifiers.each(&:check_prefill_ranges)
     end
 
@@ -84,6 +82,35 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       region = @region = Compute.create_region(ctx, @bytes)
       lifetime.defer { Compute.free_region(region) }
     end
+  end
+
+  # Memory that several arenas have in common: what is the same in all of them
+  # (the output head, which the target and the drafter both read), or what they
+  # need in turn (the temporaries of the layer groups, which run one after
+  # another; a group's inputs and what is read after it lie outside).
+  class SharedRanges
+    # spans: by graph, words first...last of its arena, in whole pages.
+    def initialize(spans)
+      @spans = spans.compare_by_identity
+      sizes = spans.values.map { |first, last| (last-first)*4 }
+      @bytes = sizes.max
+      @saved_bytes = sizes.sum - @bytes
+    end
+
+    attr_reader :saved_bytes
+
+    def place(graph, ctx, lifetime)
+      first, last = @spans[graph]
+      return unless first
+      raise ArgumentError, 'shared ranges need a lifetime' unless lifetime
+      unless @region
+        region = @region = Compute.create_region(ctx, @bytes)
+        lifetime.defer { Compute.free_region(region) }
+      end
+      Compute.check(Compute.place_in_region(ctx, @region, 0, [first*4, (last-first)*4].pack('Q*')))
+    end
+
+    def keep(graph, ctx); end
   end
 
   # The memory of the sessions that the GPU holds: for each slot, an allocation

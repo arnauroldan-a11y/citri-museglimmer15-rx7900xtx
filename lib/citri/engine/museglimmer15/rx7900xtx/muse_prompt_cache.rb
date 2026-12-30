@@ -21,8 +21,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # memory of one session is in it.
       def bytes
         total = body.sum(&:arena_bytes) + head.arena_bytes
-        return total + (drafter ? drafter.arena_bytes : 0) unless share
+        return total + (drafter ? drafter.arena_bytes : 0) - shared_ranges.sum(&:saved_bytes) unless share
         total + SharedRegion.extra_bytes(body, drafter) + drafter.ring_bytes
+      end
+
+      # What the arenas have in common, without a shared region.
+      def shared_ranges
+        return [] if share
+        heads = [head, drafter].compact
+        [body, heads].zip([:workspace_span, :head_span]).map { |graphs, span| SharedRanges.new(graphs.to_h { |g| [g, g.public_send(span)] }) }
       end
     end
 
@@ -170,16 +177,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @region = if @share_drafter
                   SharedRegion.new(graphs, build.drafter)
                 elsif build.drafter && @images
-                  SharedRegion.new([], build.drafter, slots: true)
+                  SharedRegion.new([], build.drafter, elsewhere: [build.drafter.session_span, build.drafter.head_span])
                 end
+      common = build.shared_ranges
       taps = @draft_model ? @draft_model.metadata.fetch('dflash.target_layers') : []
       MuseVerifier.open(@model, @capacity, taps: taps, batch: MuseGlimmer::RING_SLACK,
-                        gpu_index: @gpu_index, graphics_queue: @graphics_queue, lifetime: @lifetime, graphs: graphs, region: (@region if @share_drafter),
+                        gpu_index: @gpu_index, graphics_queue: @graphics_queue, lifetime: @lifetime, graphs: graphs, region: [(@region if @share_drafter), *common],
                         ring: (window if @share_drafter), slots: @slots) do |target|
         @target = target
         target.set_images(@images, @image_token) if @images
         if @draft_model
-          MuseDraft.open(@draft_model, @model, @capacity, target, lifetime: @lifetime, graph: build.drafter, region: @region, slots: @slots) do |d|
+          MuseDraft.open(@draft_model, @model, @capacity, target, lifetime: @lifetime, graph: build.drafter, region: [@region, *common], slots: @slots) do |d|
             @drafter = @region ? ResidentDrafter.new(d, rings_stay: !!@slots) : d
           end
         end
