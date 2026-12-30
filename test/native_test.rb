@@ -49,8 +49,7 @@ class NativeTest < Minitest::Test
     end
   end
 
-  # The importance-matrix formats keep the GGUF's bits in :dense; Q4_K, Q5_K
-  # and Q6_K give ggml's values.
+  # The importance-matrix formats keep the GGUF's bits in :dense.
   def test_dense_strips_hold_the_weights
     weights = Citri::Engine::MuseGlimmer15::RX7900XTX::Weights
     types = Citri::Engine::MuseGlimmer15::RX7900XTX::GGUF::TYPES
@@ -58,13 +57,10 @@ class NativeTest < Minitest::Test
     cols, rows, groups = 512, 64, 2
     # Bytes of a block; code words of a row's 256 columns, scale words after them.
     { 'IQ2_XXS' => [66, 16, 0], 'IQ2_XS' => [74, 16, 2], 'IQ2_S' => [82, 18, 2], 'IQ3_XXS' => [98, 24, 0], 'IQ3_S' => [110, 26, 1],
-      'IQ4_XS' => [136, 32, 2], 'Q4_K' => [144, 64, 8], 'Q5_K' => [176, 64, 8], 'Q6_K' => [210, 64, 8] }.each do |name, (size, codes, scales)|
+      'IQ4_XS' => [136, 32, 2] }.each do |name, (size, codes, scales)|
       type = types.index(name)
       source = random.bytes(rows*groups*size)
-      # Finite FP16 scales.
-      at = { 'Q4_K' => [0, 2], 'Q5_K' => [0, 2], 'Q6_K' => [208] }.fetch(name, [0])
-      (rows*groups).times { |b| at.each { |o| source[b*size+o, 2] = [0x1000 + random.rand(0x2000)].pack('S<') } }
-      group_words = name.start_with?('Q') ? 72*32 : size*8
+      group_words = size*8
       dense = "\0"*(rows/32*groups*group_words*4)
       assert_equal 0, weights.iq_dense(type, source, dense, cols, rows)
       words = dense.unpack('L<*')
@@ -75,7 +71,7 @@ class NativeTest < Minitest::Test
           c = Array.new(codes) { |i| i < codes/4*4 ? words[base+i/4*128+4*lane+i%4] : words[base+codes/4*128+2*lane+i%4] }
           after = base+codes*32
           bits = ->(from, n) { (0...n).sum { |k| c[(from+k)/32][(from+k)%32] << k } }
-          s = Array.new(scales) { |i| scales == 8 ? words[after+i/4*128+4*lane+i%4] : words[after+scales*lane+i] }
+          s = Array.new(scales) { |i| words[after+scales*lane+i] }
           half = words[after+scales*32+lane/2].to_i >> 16*(lane%2) & 0xffff
           byte = block.bytes
           case name
@@ -91,21 +87,11 @@ class NativeTest < Minitest::Test
           when 'IQ4_XS'
             assert_equal block[0, 8], s.pack('L<*')
             assert_equal block[8, 128], (0...8).flat_map { |b| (0...4).map { |j| c[8*j+b] } }.pack('L<*')
-          else
-            values = "\0"*1024
-            weights.dequantize(type, block, values, 256)
-            floats = ->(halves) { halves.map { |h| (h >> 10 & 31).zero? ? 0.0 : (h[15].zero? ? 1 : -1)*(1+(h & 1023)/1024.0)*2.0**((h >> 10 & 31)-15) } }
-            d, m = floats.([s[6] & 0xffff, s[6] >> 16])
-            q = c.pack('L<*').unpack(name == 'Q6_K' ? 'c*' : 'C*')
-            k = s[0, 4].pack('L<*').unpack('c*')
-            low = s[4, 2].pack('L<*').unpack('C*')
-            expected = values.unpack('e*')
-            256.times { |i| assert_in_delta expected[i], d*k[i/16]*q[i]-m*low[i/32], 1e-6*(1+expected[i].abs), "#{name} column #{i}" }
           end
-          assert_equal block[0, 2].unpack1('S<'), half, name if name.start_with?('IQ') && name != 'IQ4_XS'
+          assert_equal block[0, 2].unpack1('S<'), half, name if name != 'IQ4_XS'
         end
       end
-      assert_equal(-1, weights.iq_dense(8, "\0"*(272*32), "\0"*(272*32), 256, 32))
+      [8, types.index('Q4_K')].each { |other| assert_equal(-1, weights.iq_dense(other, "\0"*(272*32), "\0"*(272*32), 256, 32)) }
     end
     assert_raises(ArgumentError) { weights.iq_dense(21, "\0"*(110*16), "\0"*(110*16), 256, 16) }
   end

@@ -192,38 +192,6 @@ static int iq_row_halfwords(int type) {
     }
 }
 
-// Q4_K, Q5_K and Q6_K, which files of these formats use for K and V: 72 words
-// for a row's 256 columns. 64 of codes, a byte each (Q6_K's signed); a signed
-// byte of scale for each sixteen columns; an unsigned byte of minimum for
-// each 32; the FP16 scale and minimum; a word of padding.
-static void k_quant_words(int type,const uint8_t *b,uint32_t out[72]) {
-    uint8_t *codes=(uint8_t *)out;
-    int8_t *scales=(int8_t *)(out+64);
-    uint8_t *minimums=(uint8_t *)(out+68);
-    memset(out,0,288);
-    if (type==GGML_TYPE_Q6_K) {
-        for (int i=0;i<256;i++) {
-            const uint8_t *ql=b+i/128*64+i%128%64, *qh=b+128+i/128*32+i%32;
-            codes[i]=(uint8_t)((((*ql>>(i%128/64*4))&15)|(((*qh>>(i%128/32*2))&3)<<4))-32);
-        }
-        memcpy(scales,b+192,16);
-        memcpy(out+70,b+208,2);
-        return;
-    }
-    int five=type==GGML_TYPE_Q5_K;
-    for (int i=0;i<256;i++) {
-        codes[i]=(b[(five ? 48 : 16)+i/64*32+i%32]>>(i%64/32*4))&15;
-        if (five) codes[i]|=((b[16+i%32]>>(i/32))&1)<<4;
-    }
-    for (int k=0;k<8;k++) {
-        const uint8_t *q=b+4;
-        int s=k<4 ? q[k]&63 : (q[k+4]&15)|(q[k-4]>>6)<<4, m=k<4 ? q[k+4]&63 : (q[k+4]>>4)|(q[k]>>6)<<4;
-        scales[2*k]=scales[2*k+1]=(int8_t)s;
-        minimums[k]=(uint8_t)m;
-    }
-    memcpy(out+70,b,4);
-}
-
 static void put_bits(uint32_t *w, int at, int n, uint32_t v) {
     w[at/32]|=v<<(at%32);
     if (at%32+n>32) w[at/32+1]|=v>>(32-at%32);
@@ -233,8 +201,7 @@ static void put_bits(uint32_t *w, int at, int n, uint32_t v) {
 // of 32 rows side by side and, for each 256 columns of a strip, the rows' code
 // words four at a time (row 0's words 0..3, row 1's, ...; two at the end, if
 // they are not a multiple of four), then the rows' scales, then their FP16
-// scales. The importance-matrix formats keep the GGUF's bits, no more and no
-// fewer; a row's code words are
+// scales. It keeps the GGUF's bits, no more and no fewer; a row's code words are
 //   IQ3_S    18 words: 64 indices of 9 bits in a row; 8 of signs, a bit per weight
 //   IQ3_XXS  16 words of 8-bit indices; 8 of four 7-bit signs and a 4-bit scale (GGUF's)
 //   IQ2_XXS  8 words of indices; 8 as IQ3_XXS's
@@ -243,11 +210,9 @@ static void put_bits(uint32_t *w, int at, int n, uint32_t v) {
 //   IQ4_XS   32 words: word 8j+b has columns 32b+4j..32b+4j+3 in its low
 //            nibbles and the 16 columns after them in its high ones
 // and its scales one word (IQ3_S), two (IQ2_XS, IQ2_S) or IQ4_XS's eight
-// metadata bytes, which include the FP16 scale. Q4_K, Q5_K and Q6_K: see
-// k_quant_words.
+// metadata bytes, which include the FP16 scale.
 int citri_iq_dense(int type,const uint8_t *src,uint32_t *dst,int cols,int rows) {
-    int k_quant=type==GGML_TYPE_Q4_K || type==GGML_TYPE_Q5_K || type==GGML_TYPE_Q6_K;
-    int half=k_quant ? 144 : iq_row_halfwords(type);
+    int half=iq_row_halfwords(type);
     if (!half) return -1;
     if (cols%256 || rows%32) return -1;
     int groups=cols/256;
@@ -257,12 +222,6 @@ int citri_iq_dense(int type,const uint8_t *src,uint32_t *dst,int cols,int rows) 
         for (int r=0;r<32;r++) for (int g=0;g<groups;g++) {
             const uint8_t *b=src+(((size_t)strip*32+r)*groups+g)*size;
             uint32_t *out=dst+(strip*(size_t)groups+g)*group_words;
-            if (k_quant) {
-                uint32_t words[72];
-                k_quant_words(type,b,words);
-                for (int q=0;q<18;q++) memcpy(out+128*q+4*r,words+4*q,16);
-                continue;
-            }
             uint32_t c[32]={0}, scales[2]={0};
             int n=0, words=0;
             switch (type) {

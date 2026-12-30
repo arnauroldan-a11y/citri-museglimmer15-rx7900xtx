@@ -76,8 +76,6 @@ static VALUE iq_dense(VALUE self, VALUE format, VALUE input, VALUE output, VALUE
     if (r < 0 || c <= 0 || c % 256 || r % 32) rb_raise(rb_eArgError, "invalid strip dimensions");
     size_t bytes = product(row_bytes(type, c), r);
     const void *src = citri_buffer_input(input, bytes);
-    // Q4_K, Q5_K and Q6_K grow to 288 bytes per 256 weights.
-    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) bytes = product((size_t)c / 256 * 288, r);
     return INT2NUM(citri_iq_dense(type, src, citri_buffer_output(output, bytes), c, r));
 }
 

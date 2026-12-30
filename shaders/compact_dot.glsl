@@ -120,10 +120,10 @@ uint iq4_levels(uint nibbles) {
 
 // Words of 256 columns of a strip, and code words of a row in them.
 uint dense_group_words(uint t) {
-    return 16*(t==G_IQ2XXS ? 33 : t==G_IQ2XS ? 37 : t==G_IQ2S ? 41 : t==G_IQ3XXS ? 49 : t==G_IQ3S ? 55 : t==G_IQ4XS ? 68 : 144);
+    return 16*(t==G_IQ2XXS ? 33 : t==G_IQ2XS ? 37 : t==G_IQ2S ? 41 : t==G_IQ3XXS ? 49 : t==G_IQ3S ? 55 : 68);
 }
 uint dense_code_words(uint t) {
-    return t==G_IQ2XXS || t==G_IQ2XS ? 16 : t==G_IQ2S ? 18 : t==G_IQ3XXS ? 24 : t==G_IQ3S ? 26 : t==G_IQ4XS ? 32 : 64;
+    return t==G_IQ2XXS || t==G_IQ2XS ? 16 : t==G_IQ2S ? 18 : t==G_IQ3XXS ? 24 : t==G_IQ3S ? 26 : 32;
 }
 // Code word i of a row; a pair ends the count that is not a multiple of four.
 uint dense_word(uint at,uint t,uint lane,uint i) {
@@ -136,17 +136,6 @@ uint funnel(uint lo,uint hi,uint shift) { return (lo>>shift)|((hi<<1)<<(31-shift
 // row `lane`: the same block as load_quant_block gives for the GGUF's tiles.
 void load_dense_block(uint at,uint t,uint lane,uint b,out QuantBlock block) {
     uint meta=at+dense_code_words(t)*32;
-    if(t==G_Q4 || t==G_Q5 || t==G_Q6) {
-        [[unroll]] for(uint j=0;j<8;j++) block.codes[j]=dense_word(at,t,lane,8*b+j);
-        uint scales=WEIGHT_DATA[meta+4*lane+b/2]>>(16*(b%2));
-        vec2 d=unpackHalf2x16(WEIGHT_DATA[meta+128+4*lane+2]);
-        if(t==G_Q6) block.factors=half_round(d.x*vec2(bitfieldExtract(int(scales),0,8),bitfieldExtract(int(scales),8,8)));
-        else {
-            uint minimum=(WEIGHT_DATA[meta+128+4*lane+b/4]>>(8*(b%4)))&255;
-            block.factors=half_round(d*vec2(scales&255,-int(minimum)));
-        }
-        return;
-    }
     if(t==G_IQ4XS) {
         uint head=WEIGHT_DATA[meta+2*lane], low=WEIGHT_DATA[meta+2*lane+1];
         uint sc=((low>>(4*b))&15)|(((head>>(16+2*b))&3)<<4);

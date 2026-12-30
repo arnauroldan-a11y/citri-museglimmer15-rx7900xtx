@@ -29,9 +29,9 @@ Matrix = Struct.new(:type, :format, :row_bytes, :source, :packed, :dense, :dense
 muse = engine::MuseGlimmer
 MUTATE = ENV['MUTATE'] == '1'
 # Where the first integer scale of the dense strips lies, in bytes; the next row's is a few bytes on.
-SCALE_BYTES = { 'Q4_K' => 64*128, 'Q5_K' => 64*128, 'Q6_K' => 64*128, 'IQ3_S' => 26*128, 'IQ2_XS' => 16*128, 'IQ2_S' => 18*128,
+SCALE_BYTES = { 'IQ3_S' => 26*128, 'IQ2_XS' => 16*128, 'IQ2_S' => 18*128,
                 'IQ4_XS' => 32*128+4, 'IQ3_XXS' => 16*128+3, 'IQ2_XXS' => 8*128+3 }.freeze
-check_dense = (rows % 64).zero? && tensors.all? { |t| muse::DENSE_TYPES.include?(t.type) || muse::DENSE_SMALL_TYPES.include?(t.type) }
+check_dense = (rows % 64).zero? && tensors.all? { |t| muse::DENSE_TYPES.include?(t.type) }
 gate, up = tensors.map do |t|
   tile = engine::MuseGlimmer::TILES[t.type]
   abort "unsupported compact tensor type #{t.type}" unless tile && (pair || tile.last == :compact)
@@ -46,7 +46,7 @@ gate, up = tensors.map do |t|
     abort "compact_tiles returned #{status}" unless status.zero?
   end
   if check_dense
-    dense = "\0" * (weights.dense_row_size(t) * rows)
+    dense = "\0" * (row_bytes * rows)
     status = weights.iq_dense(type, source, dense, cols, rows)
     abort "iq_dense returned #{status}" unless status.zero?
     if MUTATE && t.equal?(tensors.first)

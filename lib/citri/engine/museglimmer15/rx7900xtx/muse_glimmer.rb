@@ -19,15 +19,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     STRIP_FORMAT = 32 + 15
     # Formats whose blocks qwen4_backbone_wmma scales (prompt batches).
     BACKBONE_FORMATS = %w[Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }.freeze
-    # The importance-matrix formats, and the Q4_K, Q5_K and Q6_K of the small K
-    # and V matrices beside them, in the :dense layout (citri_iq_dense), which
-    # muse_dense reads with a row per lane. Their numbers are TILES' plus 64
+    # The importance-matrix formats, in the :dense layout (citri_iq_dense),
+    # which muse_dense reads with a row per lane. Their numbers are TILES' plus 64
     # (DENSE_UNITS: ffn_down, a wave per slice of 64 rows' columns; or pairs
     # of gate and up) or 128 (DENSE_PLAIN: eight waves share 64 rows), the cut
     # each projection runs fastest with; compact_dot.glsl reads both numbers.
     DENSE_TYPES = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS].freeze
-    DENSE_SMALL_TYPES = %w[Q4_K Q5_K Q6_K].freeze
-    DENSE_SMALL_ROWS = 512
     DENSE_UNITS, DENSE_PLAIN = 64, 128
     DENSE_UNITS_NAMES = %w[ffn_gate ffn_up ffn_down].freeze
     def self.dense_format?(format) = format >= 32 + DENSE_UNITS
@@ -233,8 +230,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def dense_matrix?(t)
       cols, rows = t.dims
-      return false unless (cols % 256).zero? && (rows % 64).zero? && !strips?(t)
-      DENSE_TYPES.include?(t.type) || (DENSE_SMALL_TYPES.include?(t.type) && rows <= DENSE_SMALL_ROWS)
+      DENSE_TYPES.include?(t.type) && (cols % 256).zero? && (rows % 64).zero?
     end
 
     def dense_slices(cols) = [DENSE_SLICES, cols/256].min
@@ -670,7 +666,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def weight_row_bytes(t, expand)
       raise "unsupported weight format #{t.type} in #{t.name}" if expand
-      strips?(t) ? Weights.strip_row_size(t) : dense?(t) ? Weights.dense_row_size(t) : Weights.row_size(t)
+      strips?(t) ? Weights.strip_row_size(t) : Weights.row_size(t)
     end
 
     def upload_extra_parameters(arena)

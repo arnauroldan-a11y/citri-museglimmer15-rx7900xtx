@@ -4,8 +4,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 // Projection of up to TOKENS token rows (1: decode; 2, 4, 8: verification)
-// by the importance-matrix formats (IQ2_XXS to IQ4_XS) and, for the small K
-// and V matrices beside them, by Q4_K, Q5_K and Q6_K.
+// by the importance-matrix formats (IQ2_XXS to IQ4_XS).
 //
 // Eight tokens are limited by arithmetic, not by memory, in kernels that
 // decode these formats, so:
@@ -15,7 +14,7 @@
 // - The weights' bits are stored in the order that takes the fewest
 //   operations to decode (citri_iq_dense: strips of 32 rows, whose words lane
 //   l reads beside lane l+1's), and signs come from a table, eight at a time.
-//   The importance-matrix formats take exactly the GGUF's bytes.
+//   They take exactly the GGUF's bytes.
 // - The work is cut so that the 48 WGPs get equal parts of it:
 //   default (UNITS): a workgroup is one wave with one of p.slices slices of
 //   64 rows' columns. The slices' sums go to memory (p.scratch), and the last
@@ -69,7 +68,7 @@ layout(binding=0,std430) restrict readonly buffer Words { uint words[]; };
 layout(binding=0,std430) restrict readonly buffer Pairs { uvec2 pairs[]; };
 layout(binding=0,std430) restrict readonly buffer Quads { uvec4 quads[]; };
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride,tokens,scratch,slices; } p;
-const uint Q4K=12, Q5K=13, Q6K=14, IQ2XXS=16, IQ2XS=17, IQ3XXS=18, IQ3S=21, IQ2S=22, IQ4XS=23;
+const uint IQ2XXS=16, IQ2XS=17, IQ3XXS=18, IQ3S=21, IQ2S=22, IQ4XS=23;
 #if TOKENS == 1
 #define PACKED false
 #define TOKENS_USED 1
@@ -96,10 +95,9 @@ uint grid(uint f,uint i) { return words[p.tables+grid_at(f)+i]; }
 uvec2 grid2(uint f,uint i) { return pairs[(p.tables+grid_at(f))/2+i]; }
 uvec2 signs(uint f,uint i) { return pairs[(p.tables+signs_at(f))/2+i]; }
 
-bool k_quant(uint f) { return f==Q4K || f==Q5K || f==Q6K; }
 // A row's 256 columns: code words, then scales, in half words.
-uint code_words(uint f) { return k_quant(f) ? 64 : f==IQ4XS ? 32 : f==IQ3S ? 26 : f==IQ3XXS ? 24 : f==IQ2S ? 18 : 16; }
-uint half_words(uint f) { return k_quant(f) ? 144 : f==IQ2XXS ? 33 : f==IQ2XS ? 37 : f==IQ2S ? 41 : f==IQ3XXS ? 49 : f==IQ3S ? 55 : 68; }
+uint code_words(uint f) { return f==IQ4XS ? 32 : f==IQ3S ? 26 : f==IQ3XXS ? 24 : f==IQ2S ? 18 : 16; }
+uint half_words(uint f) { return f==IQ2XXS ? 33 : f==IQ2XS ? 37 : f==IQ2S ? 41 : f==IQ3XXS ? 49 : f==IQ3S ? 55 : 68; }
 
 uint bits_at(in uvec4 c[16],uint at,uint n) {
     uint i=at/32, s=at%32, v=c[i/4][i%4];
@@ -110,12 +108,7 @@ uint bits_at(in uvec4 c[16],uint at,uint n) {
 // Block b (32 columns): eight words of signed codes and the scales of its
 // halves. IQ4_XS's words hold columns 4j, 4j+1, 4j+16, 4j+17 and 4j+2, 4j+3,
 // 4j+18, 4j+19 for j in 0..3 (see the products).
-void decode_block(uint f,in uvec4 c[16],uvec4 scales,uint b,out uint codes[8],out ivec2 scale) {
-    if(k_quant(f)) {
-        [[unroll]] for(uint j=0;j<8;j++) codes[j]=c[2*b+j/4][j%4];
-        [[unroll]] for(uint h=0;h<2;h++) scale[h]=bitfieldExtract(int(scales[b/2]),int(16*(b%2)+8*h),8);
-        return;
-    }
+void decode_block(uint f,in uvec4 c[16],uvec2 scales,uint b,out uint codes[8],out ivec2 scale) {
     if(f==IQ4XS) {
         [[unroll]] for(uint j=0;j<4;j++) {
             uint v=c[2*j+b/4][b%4];
@@ -149,7 +142,7 @@ void decode_block(uint f,in uvec4 c[16],uvec4 scales,uint b,out uint codes[8],ou
     scale=1+2*ivec2(sc&15,sc>>4);
 }
 
-bool split_scales(uint f) { return f==IQ2XS || f==IQ2S || k_quant(f); }
+bool split_scales(uint f) { return f==IQ2XS || f==IQ2S; }
 // What the format's scale stands for beside the codes and integer scales.
 float unit(uint f) { return f==IQ3XXS ? 0.25 : f==IQ2XXS || f==IQ2XS || f==IQ2S ? 0.125 : 1.0; }
 
@@ -158,32 +151,23 @@ void sum_groups(uint f,uint base,uint row,uint first,uint step,out float acc[TOK
     uint blocks=p.cols/32, groups=blocks/8, lane=row%32, strip=base+row/32*groups*half_words(f)*16;
     [[unroll]] for(uint t=0;t<TOKENS;t++) acc[t]=0;
     for(uint g=first;g<groups;g+=step) {
-        uvec4 c[16], scales=uvec4(0);
-        uvec2 minimums=uvec2(0);
+        uvec4 c[16];
+        uvec2 scales=uvec2(0);
         uint n=code_words(f), at=strip+g*half_words(f)*16;
         [[unroll]] for(uint q=0;q<16;q++) c[q]=uvec4(0);
         [[unroll]] for(uint q=0;q<n/4;q++) c[q]=quads[at/4+32*q+lane];
         at+=n/4*128;
         if(n%4!=0) { c[n/4].xy=pairs[at/2+lane]; at+=64; }
-        vec2 d;
-        if(k_quant(f)) {
-            scales=quads[at/4+lane];
-            uvec4 v=quads[at/4+32+lane];
-            minimums=v.xy;
-            d=unpackHalf2x16(v.z);
-        } else {
-            if(f==IQ3S) { scales.x=words[at+lane]; at+=32; }
-            if(f==IQ2XS || f==IQ2S || f==IQ4XS) { scales.xy=pairs[at/2+lane]; at+=64; }
-            d=unpackHalf2x16(f==IQ4XS ? scales.x : words[at+lane/2]>>(16*(lane%2)))*unit(f);
-        }
-        float sums[TOKENS], offsets[TOKENS];
-        [[unroll]] for(uint t=0;t<TOKENS;t++) sums[t]=offsets[t]=0;
+        if(f==IQ3S) { scales.x=words[at+lane]; at+=32; }
+        if(f==IQ2XS || f==IQ2S || f==IQ4XS) { scales=pairs[at/2+lane]; at+=64; }
+        float d=unpackHalf2x16(f==IQ4XS ? scales.x : words[at+lane/2]>>(16*(lane%2))).x*unit(f);
+        float sums[TOKENS];
+        [[unroll]] for(uint t=0;t<TOKENS;t++) sums[t]=0;
         uint group_at=p.qx+g*72*TOKENS;
         [[unroll]] for(uint b=0;b<8;b++) {
             uint codes[8];
             ivec2 scale;
             decode_block(f,c,scales,b,codes,scale);
-            float minimum=float(bitfieldExtract(minimums[b/4],int(8*(b%4)),8));
             [[unroll]] for(uint t=0;t<TOKENS;t++) {
                 uint x[8];
                 uint block=p.qx+(t*blocks+8*g+b)*10;
@@ -197,13 +181,9 @@ void sum_groups(uint f,uint base,uint row,uint first,uint step,out float acc[TOK
                 }
                 sums[t]=fma(float(scale.x),float(sum.x),sums[t]);
                 if(split_scales(f)) sums[t]=fma(float(scale.y),float(sum.y),sums[t]);
-                if(k_quant(f)) offsets[t]=fma(minimum,float(int(words[PACKED ? group_at+64*TOKENS+8*t+b : block+9])),offsets[t]);
             }
         }
-        [[unroll]] for(uint t=0;t<TOKENS;t++) {
-            acc[t]=fma(d.x,sums[t],acc[t]);
-            if(k_quant(f)) acc[t]=fma(-d.y,offsets[t],acc[t]);
-        }
+        [[unroll]] for(uint t=0;t<TOKENS;t++) acc[t]=fma(d,sums[t],acc[t]);
     }
 }
 

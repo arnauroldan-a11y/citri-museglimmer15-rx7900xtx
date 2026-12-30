@@ -39,8 +39,8 @@ class MuseGlimmerTest < Minitest::Test
                        'blk.0.attn_k.weight' => ['Q5_K', 256], 'blk.0.attn_output.weight' => ['Q5_K', 6656],
                        'blk.0.attn_v.weight' => ['Q2_K', 256], 'blk.1.attn_q.weight' => ['IQ2_S', 6656 + 32])
     layouts = tensors.values.map { |t| g.send(:weight_layout, t) }
-    # Q5_K only in small matrices, and whole groups of 64 rows.
-    assert_equal [:dense, :dense, :dense, :compact, nil, :compact], layouts
+    # Only the importance-matrix formats, and whole groups of 64 rows.
+    assert_equal [:dense, :dense, :compact, :compact, nil, :compact], layouts
     assert_equal [32+21+M::DENSE_UNITS, 32+22+M::DENSE_PLAIN], tensors.values.first(2).map { |t| g.send(:projection_format, t) }
   end
 

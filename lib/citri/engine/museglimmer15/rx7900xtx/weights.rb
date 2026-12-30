@@ -20,10 +20,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # super-block, sixteen rows side by side; see citri_row_strips).
     def self.strip_row_size(t) = t.dims.first / 256 * 132
 
-    # Bytes of a row in :dense (see citri_iq_dense): the GGUF's for the
-    # importance-matrix formats; Q4_K, Q5_K and Q6_K take a byte per weight.
-    def self.dense_row_size(t) = t.type.start_with?('Q') ? t.dims.first / 256 * 288 : row_size(t)
-
     def self.read_exact(io, size, buffer = nil)
       data = io.read(size, buffer)
       raise EOFError unless data && data.bytesize == size
@@ -58,7 +54,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           raise RecodeError.new(io.path, tensor, 'its scales differ within 256 weights') if status == -2
           raise "invalid row strips for #{tensor.name}" unless status.zero?
         elsif tile_words == :dense
-          status = iq_dense(GGUF::TYPES.index(tensor.type), data, dest + start*dense_row_size(tensor), cols, count)
+          status = iq_dense(GGUF::TYPES.index(tensor.type), data, dest + start*row_size(tensor), cols, count)
           raise "invalid dense strips for #{tensor.name}" unless status.zero?
         elsif expand
           convert.call(data, floats, count * cols)
