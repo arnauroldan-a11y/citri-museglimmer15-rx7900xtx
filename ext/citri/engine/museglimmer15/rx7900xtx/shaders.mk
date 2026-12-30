@@ -17,8 +17,7 @@ build/iq-tables.bin: build/iq-tables
 # The kernels Muse Glimmer loads (see lib/citri/engine/museglimmer15/rx7900xtx).
 SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_features \
     muse_dense_units1 muse_dense_units2 muse_dense_units4 muse_dense_units8 muse_dense_plain1 muse_dense_plain2 muse_dense_plain4 muse_dense_plain8 muse_dense_swiglu1 muse_dense_swiglu2 muse_dense_swiglu4 muse_dense_swiglu8 muse_dense_mixed1 muse_dense_mixed2 muse_dense_mixed4 muse_dense_mixed8 \
-    muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_swiglu muse_matrix_int8_small muse_matrix_swiglu_small muse_move_rows muse_norm muse_norm_scalar muse_prompt_attention muse_prompt_attention4 \
-    muse_prompt_attention2 muse_prompt_attention_kv4 muse_prompt_attention_kv8 muse_prompt_attention_kv16 \
+    muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_swiglu muse_move_rows muse_norm muse_norm_scalar muse_prompt_attention muse_prompt_attention4 \
     muse_prompt_attention_full muse_prompt_attention_full_short muse_rows1 muse_rows2 muse_rows4 muse_rows8 muse_rows_swiglu1 muse_rows_swiglu2 muse_rows_swiglu4 muse_rows_swiglu8 muse_selector muse_verify_f16 muse_verify_int8 \
     muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
     muse_verify_swiglu prepare prepare_prompt prompt_attention qwen4_backbone_wmma qwen4_verify_partial \
@@ -106,19 +105,11 @@ build/muse_matrix_f16_swiglu.spv: shaders/muse_matrix_f16.comp shaders/compact_d
 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
 
 build/muse_matrix_int8.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl $(RELAX) | build
-	glslc --target-env=vulkan1.3 -DTHREADS=64 -O $< -o $@.strict
+	glslc --target-env=vulkan1.3 -O $< -o $@.strict
 	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_matrix_swiglu.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
-
-build/muse_matrix_int8_small.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl $(RELAX) | build
-	glslc --target-env=vulkan1.3 -DSMALL_PANEL -DTHREADS=32 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
-
-build/muse_matrix_swiglu_small.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl $(RELAX) | build
-	glslc --target-env=vulkan1.3 -DSMALL_PANEL -DSWIGLU -DTHREADS=64 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_move_rows.spv: shaders/muse_move_rows.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
@@ -133,20 +124,12 @@ build/muse_prompt_attention.spv: shaders/muse_prompt_attention.comp $(RELAX) | b
 	glslc --target-env=vulkan1.3 -O $< -o $@.strict
 	$(RUBY) $(RELAX) $@.strict $@
 
-build/muse_prompt_attention2.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
-	glslc --target-env=vulkan1.3 -DWAVES=2 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
-
-build/muse_prompt_attention_kv%.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
-	glslc --target-env=vulkan1.3 -DFULL_CACHE -DPREFILL_KV -DWAVES=$* -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
-
 build/muse_prompt_attention4.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DWAVES=4 -O $< -o $@.strict
 	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_prompt_attention_full.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
-	glslc --target-env=vulkan1.3 -DROLES -DFULL_CACHE -O $< -o $@.strict
+	glslc --target-env=vulkan1.3 -DFULL_CACHE -DWAVES=16 -O $< -o $@.strict
 	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_prompt_attention_full_short.spv: shaders/muse_prompt_attention.comp $(RELAX) | build

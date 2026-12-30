@@ -132,7 +132,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def noncausal? = true
     def prompt_attention_waves = meta('attention.head_count') / meta('attention.head_count_kv')
-    def prompt_attention_kernel = "muse_prompt_attention#{prompt_attention_waves}"
+    def prompt_attention_kernel(_ring) = ["muse_prompt_attention#{prompt_attention_waves}", prompt_attention_waves]
     # Only the prompt schedule runs.
     def record_scalar_grids(ctx); end
 

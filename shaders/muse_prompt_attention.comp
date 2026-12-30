@@ -25,11 +25,8 @@
 // FULL_CACHE builds the variant for 4-bit full caches; the default build
 // reads sliding-window rings. Separate builds keep the ring variant's
 // registers within six waves per SIMD.
-// ROLES (prompt batches over a full cache) divides the waves instead: four
-// score two query heads each and four sum the values of two each, a step
-// behind them, so that every tile loaded from shared memory feeds two
-// products. One wave cannot do both for two heads: the queries and the
-// accumulators alone would take 256 registers.
+// Prompt batches over a full cache use sixteen, which stage 64 keys at a
+// time with one load per thread.
 #ifndef WAVES
 #define WAVES 8
 #endif
@@ -49,9 +46,8 @@ layout(binding=0,std430) readonly buffer HalfArena { float16_t halves[]; };
 // ahead of its position in the text, which is then the word at rope.
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal,rope,seen; } p;
 #define DIM 128
-// The split boundaries and online softmax always advance in units of
-// 32. A 16-wave group can stage two such units with one load per lane.
-#if defined(PREFILL_KV) && WAVES == 16
+// Splits and the online softmax advance by 32 keys whatever is staged.
+#if defined(FULL_CACHE) && WAVES == 16
 #define KEYS 64
 #else
 #define KEYS 32
@@ -64,45 +60,31 @@ layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,spli
 #define KEY_STRIDE ((DIM+8)/2)
 #define VALUE_STRIDE ((KEYS+8)/2)
 #define VALUES (KEYS*KEY_STRIDE)
-#ifdef ROLES
-// The keys of a step; the values, weights (P^T: [head][tile][token][key]) and
-// factors of two, as the summing waves use those of the step before.
-#define VALUE_WORDS (DIM*VALUE_STRIDE)
-#define WEIGHTS (VALUES+2*VALUE_WORDS)
-#define WEIGHT_WORDS (WAVES*2*16*8)
-#define FACTORS (WEIGHTS+2*WEIGHT_WORDS)
-shared uint staged[FACTORS+2*WAVES*16];
-#else
 shared uint staged[KEYS*KEY_STRIDE+DIM*VALUE_STRIDE];
-#endif
 
 uint last, last_slot, last_ring_slot, wrap_base;
 uint position_of(uint slot) {
     if(p.ring==0) return slot;
     return slot<=last_ring_slot ? slot+wrap_base : slot+wrap_base-p.ring;
 }
-#ifndef ROLES
 uint batch_base, seen_rows;
-#endif
 bool visible(uint slot,uint pos) {
     if(slot>last_slot) return false;
     uint at=position_of(slot);
-#ifndef ROLES
     if(p.seen!=0 && at>=batch_base) return ((seen_rows>>(at-batch_base))&1u)!=0;
-#endif
     if(at>pos) return p.noncausal!=0;
     return p.ring==0 || pos-at<p.window;
 }
 
 #ifdef FULL_CACHE
-#if !defined(PREFILL_KV) && WAVES != 8
+#if WAVES*32 != KEYS*8
 #error a full cache takes one thread per key and group, for K and V
 #endif
-// Each key takes four lanes for K and four for V. In four-wave
-// prefill each lane handles both, with a separate set of codes for V. A group is an FP16 scale and offset, then eight
+// Full caches: one thread per key and group of 32 channels, for K (the first
+// half of the waves) and for V. A group is an FP16 scale and offset, then eight
 // 4-bit codes per word. Unwritten slots, which no row sees, read the last one.
-void fetch(uint slot0,uint kvhead,uint i,out uint raw[5]) {
-    uint b=i%(4*KEYS);
+void fetch(uint slot0,uint kvhead,out uint raw[5]) {
+    uint i=gl_LocalInvocationIndex, b=i%(4*KEYS);
     uint key=i<4*KEYS ? b/4 : 2*(b/8)+b%2, part=i<4*KEYS ? b%4 : (b/2)%4;
     uint at=(i<4*KEYS ? p.k : p.v)+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
     [[unroll]] for(uint j=0;j<5;j++) raw[j]=w[at+j];
@@ -110,14 +92,10 @@ void fetch(uint slot0,uint kvhead,uint i,out uint raw[5]) {
 // K's threads write sixteen words. V^T holds each channel's pair of keys as
 // one word: the pair's two threads swap halves and write sixteen channels each.
 // Streams one code word at a time so no x[16] array stays live in registers.
-void stage(uint raw[5],uint values_at,uint i) {
-    uint b=i%(4*KEYS);
+void stage(uint raw[5]) {
+    uint b=gl_LocalInvocationIndex%(4*KEYS);
     vec2 factors=unpackHalf2x16(raw[0]);
-#ifdef PREFILL_KV
-    if(i<4*KEYS) {
-#else
-    if(gl_SubgroupID<4) {
-#endif
+    if(gl_SubgroupID<WAVES/2) {
         uint at=(b/4)*KEY_STRIDE+(b%4)*16;
         [[unroll]] for(uint g=0;g<4;g++) {
             uint even=raw[1+g]&0x0f0f0f0fu, odd=(raw[1+g]>>4)&0x0f0f0f0fu;
@@ -125,7 +103,7 @@ void stage(uint raw[5],uint values_at,uint i) {
                 staged[at+4*g+j]=packFloat2x16(f16vec2((float((even>>(8*j))&255u)+factors.y)*factors.x,(float((odd>>(8*j))&255u)+factors.y)*factors.x));
         }
     } else {
-        uint second=b%2, at=values_at+(((b/2)%4)*32+16*second)*VALUE_STRIDE+b/8;
+        uint second=b%2, at=VALUES+(((b/2)%4)*32+16*second)*VALUE_STRIDE+b/8;
         [[unroll]] for(uint gp=0;gp<2;gp++) {
             uint el=raw[1+gp]&0x0f0f0f0fu, ol=(raw[1+gp]>>4)&0x0f0f0f0fu;
             uint eh=raw[3+gp]&0x0f0f0f0fu, oh=(raw[3+gp]>>4)&0x0f0f0f0fu;
@@ -170,14 +148,10 @@ void copy_ring(uint slot0,uint kvhead) {
 
 void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID;
-#ifndef ROLES
     // Batches of up to eight tokens (verification windows): a wave's sixteen
     // columns are two query heads of eight tokens each, so that no column
     // repeats a token; the workgroup covers twice the heads.
     uint span=p.batch<=8 ? 8u : 16u, pair=16u/span;
-#else
-    const uint span=16u, pair=1u;
-#endif
     uint column=lane%16, column_token=column%span;
     uint split=gl_WorkGroupID.x, token0=p.first+gl_WorkGroupID.y*span;
     uint head=(gl_WorkGroupID.z*WAVES+wave)*pair+column/span, kvhead=(gl_WorkGroupID.z*WAVES*pair)/(p.heads/p.kvheads);
@@ -214,114 +188,6 @@ void main() {
     }
     barrier();
 
-#ifdef ROLES
-    // Each wave stages one head's queries, sixteen tokens each.
-    uint half_row=lane/16, first_head=2*(wave%4);
-    {
-        uint dst=wave*16*DIM/2, pairs[32];
-        [[unroll]] for(uint k=0;k<32;k++) {
-            uint i=lane+32*k, token=min(token0+i/(DIM/2),p.batch-1);
-            uint at=p.q+(token*p.heads+gl_WorkGroupID.z*WAVES+wave)*DIM+2*(i%(DIM/2));
-            pairs[k]=packFloat2x16(f16vec2(uintBitsToFloat(w[at]),uintBitsToFloat(w[at+1])));
-        }
-        [[unroll]] for(uint k=0;k<32;k++) staged[dst+lane+32*k]=pairs[k];
-        barrier();
-    }
-    uint token_pos=w[p.pos+min(token0+column,p.batch-1)];
-    float scale=inversesqrt(float(DIM)), poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
-    uint stride=p.heads*p.splits*(DIM+2), row=p.partial+(token0+column-p.first)*stride;
-    uint chunks=(end-begin+KEYS-1)/KEYS;
-    uint codes[5];
-    fetch(begin,kvhead,gl_LocalInvocationIndex,codes);
-    // Step n scores chunk n and sums chunk n-1. All waves pass the same
-    // barriers. `held` is a wave's large state in either role, in the same
-    // registers: the queries (sixteen B operands) or the accumulators.
-    bool scores=wave<4;
-    float held[16][8];
-    if(scores) {
-        [[unroll]] for(uint q=0;q<16;q++) {
-            MAT(float16_t,gl_MatrixUseB) query;
-            coopMatLoad(query,staged,(first_head+q/8)*16*DIM/2+8*(q%8),DIM/2,gl_CooperativeMatrixLayoutColumnMajor);
-            [[unroll]] for(uint i=0;i<8;i++) held[q][i]=uintBitsToFloat(packFloat2x16(f16vec2(query[2*i],query[2*i+1])));
-        }
-    } else {
-        [[unroll]] for(uint q=0;q<16;q++) [[unroll]] for(uint i=0;i<8;i++) held[q][i]=0;
-    }
-    float mx[2]={-1.0/0.0,-1.0/0.0}, sum[2]={0.0,0.0};
-    for(uint step=0;step<=chunks;step++) {
-        uint buf=step%2, before=1-buf, chunk=begin+step*KEYS;
-        barrier();
-        if(step<chunks) { stage(codes,VALUES+buf*VALUE_WORDS,gl_LocalInvocationIndex); fetch(chunk+KEYS,kvhead,gl_LocalInvocationIndex,codes); }
-        barrier();
-        if(scores) {
-            if(step==chunks) continue;
-            MAT(float,gl_MatrixUseAccumulator) s[4];
-            [[unroll]] for(uint n=0;n<4;n++) s[n]=MAT(float,gl_MatrixUseAccumulator)(0.0);
-            // Both tiles of a query operand in a row: ACO copies the operand at
-            // its first use and keeps the copy, and all of them do not fit.
-            [[unroll]] for(uint d=0;d<8;d++) {
-                MAT(float16_t,gl_MatrixUseB) query[2];
-                [[unroll]] for(uint n=0;n<2;n++) [[unroll]] for(uint i=0;i<8;i++) {
-                    f16vec2 two=unpackFloat2x16(floatBitsToUint(held[8*n+d][i]));
-                    query[n][2*i]=two.x;
-                    query[n][2*i+1]=two.y;
-                }
-                [[unroll]] for(uint t=0;t<2;t++) {
-                    MAT(float16_t,gl_MatrixUseA) a;
-                    coopMatLoad(a,staged,16*t*KEY_STRIDE+8*d,KEY_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
-                    [[unroll]] for(uint n=0;n<2;n++) s[2*n+t]=coopMatMulAdd(a,query[n],s[2*n+t]);
-                }
-            }
-            bool whole=chunk+KEYS-1<=last_slot && chunk+KEYS-1<=bottom;
-            [[unroll]] for(uint n=0;n<2;n++) {
-                float x[16], local=-1.0/0.0;
-                [[unroll]] for(uint i=0;i<16;i++) x[i]=s[2*n+i/8][i%8]*scale;
-                [[branch]] if(!whole) [[unroll]] for(uint i=0;i<16;i++) if(!visible(chunk+2*i+half_row,token_pos)) x[i]=-1.0/0.0;
-                [[unroll]] for(uint i=0;i<16;i++) local=max(local,x[i]);
-                float next=max(mx[n],max(local,subgroupShuffleXor(local,16)));
-                float factor=mx[n]==-1.0/0.0 ? 0.0 : exp(mx[n]-next);
-                float total=0, top_score=next==-1.0/0.0 ? 0.0 : next;
-                [[unroll]] for(uint i=0;i<16;i++) { x[i]=exp(x[i]-top_score); total+=x[i]; }
-                // The lane of the even keys writes tile 0's column, its partner tile 1's.
-                uint at=WEIGHTS+buf*WEIGHT_WORDS+(((first_head+n)*2+half_row)*16+column)*8;
-                [[unroll]] for(uint i=0;i<8;i++) {
-                    float own=half_row==0 ? x[i] : x[8+i], other=subgroupShuffleXor(half_row==0 ? x[8+i] : x[i],16);
-                    staged[at+i]=packFloat2x16(half_row==0 ? f16vec2(own,other) : f16vec2(other,own));
-                }
-                if(half_row==0) staged[FACTORS+(buf*WAVES+first_head+n)*16+column]=floatBitsToUint(factor);
-                sum[n]=sum[n]*factor+total+subgroupShuffleXor(total,16);
-                mx[n]=next;
-            }
-        } else {
-            if(step==0) continue;
-            MAT(float16_t,gl_MatrixUseB) weights[4];
-            [[unroll]] for(uint n=0;n<2;n++) {
-                float factor=uintBitsToFloat(staged[FACTORS+(before*WAVES+first_head+n)*16+column]);
-                if(!subgroupAll(factor==1.0)) [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++) held[8*n+d][i]*=factor;
-                [[unroll]] for(uint t=0;t<2;t++) coopMatLoad(weights[2*n+t],staged,WEIGHTS+before*WEIGHT_WORDS+((first_head+n)*2+t)*16*8,8,gl_CooperativeMatrixLayoutColumnMajor);
-            }
-            [[unroll]] for(uint d=0;d<8;d++) {
-                MAT(float,gl_MatrixUseAccumulator) acc[2];
-                [[unroll]] for(uint n=0;n<2;n++) [[unroll]] for(uint i=0;i<8;i++) acc[n][i]=held[8*n+d][i];
-                [[unroll]] for(uint t=0;t<2;t++) {
-                    MAT(float16_t,gl_MatrixUseA) a;
-                    coopMatLoad(a,staged,VALUES+before*VALUE_WORDS+16*d*VALUE_STRIDE+8*t,VALUE_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
-                    [[unroll]] for(uint n=0;n<2;n++) acc[n]=coopMatMulAdd(a,weights[2*n+t],acc[n]);
-                }
-                [[unroll]] for(uint n=0;n<2;n++) [[unroll]] for(uint i=0;i<8;i++) held[8*n+d][i]=acc[n][i];
-            }
-        }
-    }
-    [[unroll]] for(uint n=0;n<2;n++) {
-        uint head=gl_WorkGroupID.z*WAVES+first_head+n, dst=row+(head*p.splits+split)*(DIM+2);
-        if(!scores) {
-            [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++) values[dst+16*d+2*i+half_row]=held[8*n+d][i]+poison;
-        } else if(half_row==0) {
-            values[dst+DIM]=mx[n]+poison;
-            values[dst+DIM+1]=sum[n]+poison;
-        }
-    }
-#else
     MAT(float16_t,gl_MatrixUseB) query[8];
     // Q^T as eight B operands (channels by tokens) built in registers,
     // without barriers. B element e of lane l is channel 16d+e of token l%16.
@@ -336,25 +202,19 @@ void main() {
 
     // This lane's token, and its half of each 16-key tile.
     uint token_pos=w[p.pos+min(token0+column_token,p.batch-1)], half_row=lane/16;
-#ifndef ROLES
     if(p.seen!=0) {
         batch_base=w[p.pos];
         token_pos=w[p.rope+min(token0+column_token,p.batch-1)];
         seen_rows=w[p.seen+min(token0+column_token,p.batch-1)];
     }
-#endif
     float scale=inversesqrt(float(DIM));
     float mx=-1.0/0.0, sum=0;
     MAT(float,gl_MatrixUseAccumulator) acc[8];
     [[unroll]] for(uint d=0;d<8;d++) acc[d]=MAT(float,gl_MatrixUseAccumulator)(0.0);
 #ifdef FULL_CACHE
-#if WAVES == 4
-    uint vcodes[5];
-    fetch(begin,kvhead,gl_LocalInvocationIndex+128,vcodes);
-#endif
     // Each chunk's codes load beside the matrices of the chunk before it.
     uint codes[5];
-    fetch(begin,kvhead,gl_LocalInvocationIndex,codes);
+    fetch(begin,kvhead,codes);
 #endif
     for(uint chunk=begin;chunk<end;chunk+=KEYS) {
 #ifndef FULL_CACHE
@@ -376,12 +236,8 @@ void main() {
 #endif
         barrier();
 #ifdef FULL_CACHE
-        stage(codes,VALUES,gl_LocalInvocationIndex);
-#if WAVES == 4
-        stage(vcodes,VALUES,gl_LocalInvocationIndex+128);
-        fetch(chunk+KEYS,kvhead,gl_LocalInvocationIndex+128,vcodes);
-#endif
-        fetch(chunk+KEYS,kvhead,gl_LocalInvocationIndex,codes);
+        stage(codes);
+        fetch(chunk+KEYS,kvhead,codes);
 #else
         copy_ring(chunk,kvhead);
 #endif
@@ -465,5 +321,4 @@ void main() {
         values[dst+DIM]=mx+poison;
         values[dst+DIM+1]=sum+poison;
     }
-#endif
 }

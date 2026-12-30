@@ -62,16 +62,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @variants.each_key.all? { |first, _| first == STRIP_FORMAT }
     end
 
-    def prefill_attention_variant(ring, repeat)
-      tuning = PREFILL_WAVES[@batch]
-      return unless tuning && strip_projections?
-      waves = ring.zero? ? tuning.full : tuning.sliding
-      # Each workgroup must stay within one KV head.
-      return unless (repeat % waves).zero?
-      kernel = ring.zero? ? "muse_prompt_attention_kv#{waves}" : "muse_prompt_attention#{waves}"
-      [kernel, waves]
-    end
-
     def projection_route(...)
       super.tap { |route| @tiled = true if @batch == 16 && route == :tile }
     end
@@ -383,8 +373,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # and one shorter than TAIL_BATCH runs as verification-width rows (widest
     # at a time, then the rest, padding nine to fifteen rows to sixteen).
     # Yields each run's position and token count before the next run replaces
-    # its features.
-    TAIL_BATCH = 64
+    # its features. From 49 tokens, that would take four runs of sixteen rows,
+    # and the 64-token batch takes less time than those.
+    TAIL_BATCH = 49
     def prefill(ids, tails: false)
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       short = widest

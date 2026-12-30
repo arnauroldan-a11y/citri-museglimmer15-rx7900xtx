@@ -13,7 +13,7 @@
 // with a token is xs * (fx_g * sum(q*c) + fy_g * sum(c)): sixteen
 // 16x16x16 int8 products give sum(q*c) exactly in int32, and the factors
 // fold it into FP32 once per group. A workgroup of THREADS/32 waves32 owns
-// ROWS rows (twice the output rows for SWIGLU) and TOKENS tokens, each wave 32 rows
+// ROWS rows (64, or 128 for SWIGLU) and TOKENS tokens, each wave 32 rows
 // by ACC_C*16 tokens, so that per sixteen columns two weight tiles and ACC_C
 // activation tile loads feed 2*ACC_C products. The weights are strips of
 // sixteen rows (citri_row_strips): lane l keeps its own rows' words in
@@ -23,10 +23,10 @@
 // of lane l: row 2i+l/16, column l%16) is checked at startup; a mismatch
 // writes NaN.
 //
-// A workgroup of four waves and 64 tokens stages 9.2 KiB, so that several
-// fit in a CU where RADV runs these shaders in CU mode (from Mesa 25.3). 128
-// rows by 128 tokens in eight waves is 7% slower there, and at most 1% faster
-// in WGP mode, before 25.3.
+// A workgroup of 64 tokens (four waves for SWIGLU, else two) stages 9.2 KiB,
+// so that several fit in a CU where RADV runs these shaders in CU mode (from
+// Mesa 25.3). 128 rows by 128 tokens in eight waves is 7% slower there, and at
+// most 1% faster in WGP mode, before 25.3.
 //
 // SWIGLU builds the FFN's gate and up products in one: a workgroup's rows
 // alternate sixteen gate rows (weights a) and the same sixteen up rows
@@ -40,27 +40,16 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 // Weight tensors start 16-word aligned.
 layout(binding=0,std430) restrict readonly buffer Quads { uvec4 weight_quads[]; };
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
-#ifdef SMALL_PANEL
-#ifdef SWIGLU
-#define ROWS 64
-#define TOKENS 64
-#else
-#define ROWS 32
-#define TOKENS 32
-#endif
-#else
 #ifdef SWIGLU
 #define ROWS 128
+#define THREADS 128
 #else
 #define ROWS 64
+#define THREADS 64
 #endif
 #define TOKENS 64
-#endif
-#ifndef THREADS
-#define THREADS 128
-#endif
-// Smaller workgroups keep more accumulators per lane. Stage activations
-// directly into shared memory and only fetch scales and sums once per group.
+// Two waves keep more accumulators per lane. They copy the activations
+// straight to shared memory, and fetch scales and sums once per group.
 #define PREFETCH_X (THREADS == 128)
 // Row groups of 32 (a wave's rows), waves per row group, and each wave's
 // tiles of 16 tokens.
