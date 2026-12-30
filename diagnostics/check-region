@@ -48,6 +48,20 @@ vk.open(8 * mib, shader) do |a, arena_a|
     vk.check(vk.side_copy(a, [4 * mib, 0, mib].pack('Q3'), false))
     vk.check(vk.run(a))
     check.call('side copies move bytes within the arena', arena_a[4 * mib, mib] == 'A' * mib)
+    # A second memory for the region: each keeps its own contents.
+    vk.check(vk.add_region_memory(region))
+    vk.check(vk.select_region(region, 1))
+    vk.check(vk.side_copy(a, [4, 5, 6].flat_map { |at| [at * mib, 0, mib] }.pack('Q*'), false))
+    vk.check(vk.run(a))
+    check.call('the second memory takes its own contents', arena_a[4 * mib, 3 * mib] == 'A' * (3 * mib))
+    vk.check(vk.select_region(region, 0))
+    vk.check(vk.run(a))
+    check.call('the first memory still has what it had', arena_a[5 * mib, 2 * mib] == 'C' * (2 * mib))
+    vk.check(vk.select_region(region, 1))
+    vk.check(vk.run(a))
+    check.call('and so has the second', arena_a[4 * mib, 3 * mib] == 'A' * (3 * mib))
+    vk.check(vk.select_region(region, 0))
+    check.call('there is no third', !vk.select_region(region, 2).zero?)
     # The region's memory freed and replaced: the binding holds, and the
     # contents come back from A's image.
     vk.check(vk.release_region(region))
@@ -57,7 +71,7 @@ vk.open(8 * mib, shader) do |a, arena_a|
     check.call('after release and acquire, restore_image brings back the kept range', arena_a[2 * mib, mib] == 'A' * mib)
     check.call("A's own bytes survive the release",
                arena_a[0, 2 * mib] == 'A' * (2 * mib) && arena_a[3 * mib, mib] == 'A' * mib)
-    puts "PCI address #{vk.pci_address(a)}"
+    puts "PCI address #{vk.pci_address(nil)}"
   end
   vk.free_region(region)
 end

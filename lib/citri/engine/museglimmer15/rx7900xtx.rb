@@ -14,6 +14,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--disable-recode' => 'Run a main model whose Q4_K matrices cannot be recoded for the faster kernels (default: the preset\'s)',
       '--context-size N' => 'Context capacity in tokens (default 262144, or less to fit in GPU memory)',
       '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)',
+      '--enable-graphics-queue' => 'Run on the graphics queue: about 2% faster, but a desktop on the same GPU stutters',
+      '--disable-graphics-queue' => 'Run on a compute queue (default: if a monitor is connected to the GPU)',
       '--draft FILE' => 'Use this DFlash drafter GGUF (default: the preset\'s)',
       '--disable-draft' => 'Decode without a drafter',
       '--mmproj FILE' => 'Accept images, encoded with this vision projector GGUF (default: the preset\'s)',
@@ -30,7 +32,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--min-p P' => 'Minimum probability relative to the most likely token (default 0)',
       '--presence-penalty N' => 'Presence penalty for recent tokens (default 0)',
       '--repetition-penalty N' => 'Repetition penalty for recent tokens (default 1)',
-      '--enable-tolerant-tool-calls' => 'Rescue broken function calls where possible (default: return them as text)',
+      '--enable-tolerant-tool-calls' => 'Deprecated, has no effect: function calls are kept to a form that can be read',
       '--parallel N' => 'Requests that take turns; more wait (default 1)',
       '--gpu-sessions N' => 'Sessions kept in GPU memory (default: as many as fit beside the image encoder)',
       '--cache-sessions N' => 'Deprecated, has no effect: --cache-size alone limits the prompt cache',
@@ -48,14 +50,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, chat_template_kwargs: {}, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, parallel: 1, gpu_sessions: nil, cache_sessions: nil, cache_storage: :ram, cache_size: 4096,
-                 tolerant_tool_calls: false, recode: nil, share_drafter: false)
+                 tolerant_tool_calls: nil, recode: nil, graphics_queue: nil, share_drafter: false)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
-    raise ArgumentError, 'tolerant-tool-calls must be enabled or disabled' unless [true, false].include?(tolerant_tool_calls)
-    @tolerant_tool_calls = tolerant_tool_calls
     raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
+    raise ArgumentError, 'graphics-queue must be enabled or disabled' unless [nil, true, false].include?(graphics_queue)
     model, draft, mmproj, recode = Models.resolve(model, draft, vision, mmproj, recode)
     gpu_index = integer('gpu', gpu) if gpu
     raise ArgumentError, 'GPU index must be nonnegative' if gpu_index&.negative?
@@ -74,6 +75,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     gpu_sessions = integer('gpu-sessions', gpu_sessions) if gpu_sessions
     raise ArgumentError, 'gpu-sessions must be positive' if gpu_sessions && !gpu_sessions.positive?
     warn 'warning: --cache-sessions is deprecated and has no effect; --cache-size limits the prompt cache' if cache_sessions
+    warn 'warning: --enable-tolerant-tool-calls is deprecated and has no effect; function calls are kept to a form that can be read' if tolerant_tool_calls
     storage = cache_storage.to_sym
     raise ArgumentError, 'cache-storage must be file or ram' unless %i[file ram].include?(storage)
     budget = integer('cache-size', cache_size)
@@ -91,6 +93,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @model_id = model_id || @model.metadata.fetch('general.name', File.basename(model, '.gguf'))
     @draft = draft
     @vocab = Vocab.open(model)
+    @token_ids = TokenIds.new(@vocab)
     specials = Vocab.specials(@vocab)
     @special_sizes = specials.to_h { |id, text, _| [id, text.bytesize] }
     # Longest first, the order in which llama.cpp matches them.
@@ -98,15 +101,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @message_start, @message_body, @message_end, @turn_end = %w[<|start|> <|message|> <|eom|> <|eot|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
-    build, sessions = plan_memory(draft, gpu_index, requested, explicit, share_drafter, gpu_sessions)
-    if build.share && @parallel > 1
-      raise ArgumentError, '--parallel needs a drafter that stays in GPU memory: lower --context-size or pass --disable-draft'
+    graphics_queue = graphics_queue?(gpu_index) if graphics_queue.nil?
+    build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
+    if build.share && (@parallel > 1 || (gpu_sessions || 1) > 1)
+      raise ArgumentError, "#{@parallel > 1 ? '--parallel' : '--gpu-sessions'} above 1 needs a drafter that stays in GPU memory: " \
+                           'lower --context-size or pass --disable-draft'
     end
     @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, ram_mib: budget, storage: storage,
                                  images: @images, image_token: @image_token, share_drafter: build.share, build: build,
-                                 gpu_sessions: sessions)
+                                 gpu_sessions: gpu_sessions, graphics_queue: graphics_queue)
     @cache.allocate(@defaults)
+    unless gpu_sessions || build.share
+      warn "sessions in GPU memory: #{@cache.resident_sessions}, #{@cache.session_bytes / 2**20} MiB each"
+    end
     if @images && (room = @cache.room_for_images) < @images.gpu_bytes
       @vision_off = "images are off: the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and " \
                     "#{room / 2**20} MiB can be made free"
@@ -119,10 +127,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   DEFAULT_CONTEXT = 262_144
 
+  # Whether to run on the graphics queue when no option says so: only if no
+  # monitor is connected to the GPU, as a desktop would stutter.
+  def graphics_queue?(gpu_index)
+    case Compute.monitor?(Compute.pci_address(gpu_index))
+    when false
+      warn 'GPU queue: graphics, as no monitor is connected (--disable-graphics-queue if a desktop on this GPU stutters)'
+      return true
+    when true
+      warn 'GPU queue: compute, as a monitor is connected (--enable-graphics-queue is about 2% faster, but the desktop stutters)'
+    else
+      warn 'GPU queue: compute, as Linux does not tell whether a monitor is connected'
+    end
+    false
+  end
+  private :graphics_queue?
+
   # The graphs that fit any request (MusePromptCache.plan), with a warning
-  # when the drafter shares GPU memory or the context is smaller than asked,
-  # and the number of sessions that the GPU holds.
-  def plan_memory(draft, gpu_index, requested, explicit, share_drafter, gpu_sessions)
+  # when the drafter shares GPU memory or the context is smaller than asked.
+  def plan_memory(draft, gpu_index, requested, explicit, share_drafter)
     draft_model = GGUF.new(draft) if draft
     available = Compute.vram_available(gpu_index)
     build, how = MusePromptCache.plan(@model, draft_model, requested, explicit: explicit, available: available)
@@ -138,17 +161,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       warn "warning: the context is #{build.capacity} tokens, not #{requested}, to fit in GPU memory " \
            "(#{available / 2**20} MiB free)#{'; the drafter shares GPU memory with prefill' if build.share}"
     end
-    encoder = @images ? @images.gpu_bytes : 0
-    sessions, = build.sessions_in(available - MusePromptCache::MARGIN, encoder)
-    if gpu_sessions
-      _, most = build.sessions_in(available, encoder)
-      if gpu_sessions > most
-        raise ArgumentError, "GPU memory is full: with a context of #{build.capacity} tokens, #{most} of the #{gpu_sessions} " \
-                             "--gpu-sessions fit, at #{build.session_bytes / 2**20} MiB each"
-      end
-      sessions = gpu_sessions
-    end
-    [build, sessions]
+    build
   end
   private :plan_memory
 
@@ -200,6 +213,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
     sampling = MuseSampling.new(model: @model, draft: @draft, **@sampling_options.merge(request.sampling))
     conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), kwargs) if request.chat
+    sampling.keep_to(conversation.call_format, @token_ids) if conversation
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
     return Prepared.new(Vocab.tokens(@vocab, text), sampling, nil, {}) unless request.chat
@@ -229,27 +243,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     finish = lambda do
       if call_bytes
         body = call_bytes.force_encoding('UTF-8').scrub
-        if (call = conversation.parse_call(body, call_recipient))
-          body = ''
-          found = [call]
-        elsif @tolerant_tool_calls
-          found, body = conversation.parse_calls(body, call_recipient) || [[], body]
+        if (call = conversation.parse_call(body))
+          yield :tool_calls, [call.merge(index: calls)]
+          calls += 1
         else
-          found = []
-        end
-        # A call cut off by the token limit is not the model's mistake.
-        if found.empty? && timings.predicted_n < limit
-          request.errors.puts "unreadable call to #{call_recipient}, returned as text: #{body.inspect}" \
-                              "#{' (--enable-tolerant-tool-calls can rescue some broken calls)' unless @tolerant_tool_calls}"
-        end
-        if found.empty? || !body.empty?
+          # A call cut off by the token limit is not the model's mistake.
+          if timings.predicted_n < limit
+            request.errors.puts "unreadable call to #{call_recipient}, returned as text: #{body.inspect}"
+          end
           content = text.call(:content)
           throw :stop, 'stop' unless content.write(body)
           content.finish
-        end
-        found.each do |tool_call|
-          yield :tool_calls, [tool_call.merge(index: calls)]
-          calls += 1
         end
         call_bytes = nil
       end

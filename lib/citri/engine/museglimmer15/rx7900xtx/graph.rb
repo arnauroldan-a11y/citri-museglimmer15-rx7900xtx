@@ -114,9 +114,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # bindings 1, 2, ... (the first one's device is used). region: a
     # SharedRegion or SessionSlots, or an array of them, that places part or all of this arena (resident only).
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [],
-            region: nil)
+            region: nil, graphics_queue: false)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first || shared.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0,
+      Compute.open(arena_bytes, paths.shift, parent: previous&.first || shared.first, gpu_index: gpu_index, graphics_queue: graphics_queue, workspace_bytes: workspace_bytes || 0,
                    shared_buffers: shared.size, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
         shared.each_with_index { |source, i| Compute.check(Compute.bind_shared_buffer(ctx, 1+i, source)) }

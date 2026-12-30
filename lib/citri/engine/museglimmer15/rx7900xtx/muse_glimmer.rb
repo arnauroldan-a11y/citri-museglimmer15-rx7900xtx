@@ -87,6 +87,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       arena[@penalty_input*4, data.bytesize] = data
     end
 
+    # The logits of a row of the last run (0 for a single token), as the
+    # candidates were picked from them: scaled, capped and penalized.
+    def logits(ctx, row)
+      offset, words = @logits
+      raise RangeError, 'no such row' unless row.between?(0, @batch-1)
+      Compute.transfer_kv(ctx, (offset+row*words)*4, offset*4, words*4, words*4, nil, nil, false)
+    end
+
     private
 
     # Consecutive projections of one quantized input into separate outputs
@@ -151,9 +159,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def input_width = @emb
     def extra_inputs = @penalty_input ? [[@penalty_input, Sampling::HISTORY+2]] : []
 
+    # Where the logits method copies a row to.
+    def extra_transfer_ranges = super + [@logits].compact
+
     # Sampling sees the scaled and capped logits, as llama.cpp's sampler does.
     def select_output(greedy)
       if @candidates.positive?
+        @logits = [@output, @output_size]
         scale, cap = meta('logit_scale'), meta('final_logit_softcapping')
         record(0, (@output_size+63)/64, 23, @output, @output_size, bits(scale), bits(cap))
         @penalty_input = alloc(Sampling::HISTORY+2)
