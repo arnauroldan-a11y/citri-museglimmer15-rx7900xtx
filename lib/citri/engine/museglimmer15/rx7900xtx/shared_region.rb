@@ -86,13 +86,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
   end
 
-  # The memory of the sessions that the GPU holds: for each slot, the sessions'
-  # part (MuseGlimmer#session_span) of every graph's arena. One slot is in use,
-  # which means that the arenas are bound to its memory: what the command
-  # buffers address stays the same. The target and the drafter keep the rest of
-  # a session, in Ruby; they are the members.
+  # The memory of the sessions that the GPU holds: for each slot, an allocation
+  # with the sessions' part (MuseGlimmer#session_span) of every graph's arena.
+  # There is one slot at first; add makes more once the graphs are open. One
+  # slot is in use, which means that the arenas are bound to its memory: what
+  # the command buffers address stays the same. The target and the drafter keep
+  # the rest of a session, in Ruby; they are the members.
   class SessionSlots
-    # The bytes of a slot.
     def self.bytes(graphs) = graphs.sum { |g| spans(g).last }
 
     def self.spans(graph)
@@ -100,10 +100,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [first*4, (last-first)*4]
     end
 
-    attr_reader :count, :current
+    # The slots, the one in use and the bytes of each.
+    attr_reader :count, :current, :bytes
 
-    def initialize(graphs, count)
-      @graphs, @count, @current = graphs, count, 0
+    def initialize(graphs)
+      @graphs, @count, @current = graphs, 1, 0
       @bytes = self.class.bytes(graphs)
       @members = []
     end
@@ -113,7 +114,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       start, length = self.class.spans(graph)
       return if length.zero?
       unless @region
-        region = @region = Compute.create_region(ctx, @bytes*@count)
+        region = @region = Compute.create_region(ctx, @bytes)
         lifetime.defer { Compute.free_region(region) }
       end
       before = @graphs.take_while { |g| !g.equal?(graph) }
@@ -124,11 +125,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def join(member) = @members << member
 
+    # Another slot; false when the GPU has no memory for it.
+    def add
+      return false unless Compute.add_region_memory(@region).zero?
+      @count += 1
+      true
+    end
+
     def use(slot)
       return if slot == @current
       raise RangeError, "there is no session slot #{slot}" unless slot.between?(0, @count-1)
       @members.each { |member| member.leave_slot(@current) }
-      Compute.check(Compute.select_region(@region, slot*@bytes))
+      Compute.check(Compute.select_region(@region, slot))
       @members.each { |member| member.enter_slot(slot) }
       @current = slot
     end

@@ -17,22 +17,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # and the drafter, split for a shared region when share.
     Build = Struct.new(:capacity, :share, :body, :head, :drafter) do
       # The device memory they take: with a shared region, the arenas' own
-      # memory, the region and the drafter's feature rings.
+      # memory, the region and the drafter's feature rings. Without one, the
+      # memory of one session is in it.
       def bytes
         total = body.sum(&:arena_bytes) + head.arena_bytes
         return total + (drafter ? drafter.arena_bytes : 0) unless share
         total + SharedRegion.extra_bytes(body, drafter) + drafter.ring_bytes
-      end
-
-      # The memory of each session, of which bytes counts one.
-      def session_bytes = SessionSlots.bytes(body + [drafter].compact)
-
-      # How many sessions fit in limit bytes, leaving the image encoder its
-      # memory (0 without one), and how many do if it borrows the drafter's.
-      def sessions_in(limit, encoder)
-        return [1, 1] if share
-        borrowed = drafter ? drafter.arena_bytes - SessionSlots.bytes([drafter]) : 0
-        [encoder, [encoder-borrowed, 0].max].map { |room| 1 + [(limit-bytes-room)/session_bytes, 0].max }
       end
     end
 
@@ -43,9 +33,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       Build.new(capacity, share, body, MuseVerifierGraph.head(model, capacity), drafter)
     end
 
-    # Memory left free when the context size is chosen here: the driver's
-    # and this process's allocations beside the arenas (about 32 MiB on an
-    # RX 7900 XTX) and some room for other processes.
+    # Memory left free when the context size or the number of sessions is
+    # chosen here: the driver's and this process's allocations beside the
+    # arenas (about 32 MiB on an RX 7900 XTX) and some room for other processes.
     MARGIN = 100 * 2**20
     # Chosen context sizes are multiples of this, and at least this.
     STEP = 4096
@@ -99,18 +89,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # share device memory (SharedRegion); the drafter's features then wait
     # in a ring until decoding. build: graphs (from build) for the first
     # bind, if its capacity and sharing match. gpu_sessions: the sessions that
-    # the GPU holds, one if the drafter shares memory.
+    # the GPU holds, by default as many as fit beside the image encoder; one
+    # if the drafter shares memory.
     def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil, share_drafter: false,
-                   build: nil, gpu_sessions: 1, **options)
+                   build: nil, gpu_sessions: nil, **options)
       super(capacity, **options)
-      @resident_sessions = gpu_sessions
+      @gpu_sessions = gpu_sessions
       @model, @vocab, @gpu_index, @images, @image_token = model, vocab, gpu_index, images, image_token
       @draft_model = GGUF.new(draft) if draft
       @share_drafter = share_drafter && !!draft
       @build = build
     end
 
-    attr_reader :resident_sessions
+    def resident_sessions = @slots&.count || 1
+
+    # The bytes of each session in GPU memory.
+    def session_bytes = @slots&.bytes
 
     # Without images (when the image encoder cannot fit).
     def disable_images
@@ -172,7 +166,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # With images encoded on the GPU, the drafter stays in a region of its
       # own when it does not share one, so that the encoder can take its
       # memory (make_room).
-      @slots = SessionSlots.new(build.body + [build.drafter].compact, @resident_sessions) unless @share_drafter
+      @slots = SessionSlots.new(build.body + [build.drafter].compact) unless @share_drafter
       @region = if @share_drafter
                   SharedRegion.new(graphs, build.drafter)
                 elsif build.drafter && @images
@@ -190,8 +184,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           end
         end
       end
+      add_sessions if @slots
       # The upload clears the first one.
-      (1...@resident_sessions).each do |slot|
+      (1...resident_sessions).each do |slot|
         @target.rewind(0, nil, slot: slot)
         @drafter&.rewind(nil, slot: slot)
       end
@@ -200,6 +195,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @vram = VRAMCounter.new(Compute.pci_address(@target.context))
         @images.gpu_address = @vram.address
         @images.gate = method(:make_room)
+      end
+    end
+
+    # The sessions after the first. The number stays the same if the graphs are
+    # opened again.
+    def add_sessions
+      if @gpu_sessions
+        while @slots.count < @gpu_sessions
+          next if @slots.add
+          raise ArgumentError, "GPU memory is full: with a context of #{@capacity} tokens, #{@slots.count} of the #{@gpu_sessions} " \
+                               "--gpu-sessions fit, at #{@slots.bytes / 2**20} MiB each"
+        end
+      else
+        needed = @slots.bytes + MARGIN + (@images ? @images.gpu_bytes : 0)
+        nil while Compute.vram_available(@gpu_index) >= needed && @slots.add
+        @gpu_sessions = @slots.count
       end
     end
 

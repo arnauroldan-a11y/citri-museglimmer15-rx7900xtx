@@ -98,15 +98,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @message_start, @message_body, @message_end, @turn_end = %w[<|start|> <|message|> <|eom|> <|eot|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
-    build, sessions = plan_memory(draft, gpu_index, requested, explicit, share_drafter, gpu_sessions)
-    if build.share && @parallel > 1
-      raise ArgumentError, '--parallel needs a drafter that stays in GPU memory: lower --context-size or pass --disable-draft'
+    build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
+    if build.share && (@parallel > 1 || (gpu_sessions || 1) > 1)
+      raise ArgumentError, "#{@parallel > 1 ? '--parallel' : '--gpu-sessions'} above 1 needs a drafter that stays in GPU memory: " \
+                           'lower --context-size or pass --disable-draft'
     end
     @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, ram_mib: budget, storage: storage,
                                  images: @images, image_token: @image_token, share_drafter: build.share, build: build,
-                                 gpu_sessions: sessions)
+                                 gpu_sessions: gpu_sessions)
     @cache.allocate(@defaults)
+    unless gpu_sessions || build.share
+      warn "sessions in GPU memory: #{@cache.resident_sessions}, #{@cache.session_bytes / 2**20} MiB each"
+    end
     if @images && (room = @cache.room_for_images) < @images.gpu_bytes
       @vision_off = "images are off: the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and " \
                     "#{room / 2**20} MiB can be made free"
@@ -120,9 +124,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   DEFAULT_CONTEXT = 262_144
 
   # The graphs that fit any request (MusePromptCache.plan), with a warning
-  # when the drafter shares GPU memory or the context is smaller than asked,
-  # and the number of sessions that the GPU holds.
-  def plan_memory(draft, gpu_index, requested, explicit, share_drafter, gpu_sessions)
+  # when the drafter shares GPU memory or the context is smaller than asked.
+  def plan_memory(draft, gpu_index, requested, explicit, share_drafter)
     draft_model = GGUF.new(draft) if draft
     available = Compute.vram_available(gpu_index)
     build, how = MusePromptCache.plan(@model, draft_model, requested, explicit: explicit, available: available)
@@ -138,17 +141,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       warn "warning: the context is #{build.capacity} tokens, not #{requested}, to fit in GPU memory " \
            "(#{available / 2**20} MiB free)#{'; the drafter shares GPU memory with prefill' if build.share}"
     end
-    encoder = @images ? @images.gpu_bytes : 0
-    sessions, = build.sessions_in(available - MusePromptCache::MARGIN, encoder)
-    if gpu_sessions
-      _, most = build.sessions_in(available, encoder)
-      if gpu_sessions > most
-        raise ArgumentError, "GPU memory is full: with a context of #{build.capacity} tokens, #{most} of the #{gpu_sessions} " \
-                             "--gpu-sessions fit, at #{build.session_bytes / 2**20} MiB each"
-      end
-      sessions = gpu_sessions
-    end
-    [build, sessions]
+    build
   end
   private :plan_memory
 

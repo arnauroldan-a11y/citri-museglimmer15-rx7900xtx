@@ -16,9 +16,9 @@ typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
  * contents for the same ranges (session slots), of which select binds one. */
 struct CitriRegion {
     VkDevice device;
-    VkDeviceMemory memory;  // VK_NULL_HANDLE while released
-    VkDeviceSize bytes, base; // base: added to every placement's offset
-    uint32_t type, user_count;
+    VkDeviceMemory *memories; // one is in use; VK_NULL_HANDLE while released
+    VkDeviceSize bytes;       // of each
+    uint32_t type, count, current, user_count;
     Compute **users;        // the arenas placed in it, for rebinding
 };
 
@@ -548,7 +548,7 @@ static int allocate_local(Compute *c) {
             Placement *p = &c->placements[k];
             if (p->region->type != type || !(req.memoryTypeBits & (1u << type)) || p->offset % req.alignment ||
                 p->start < end || p->start % req.alignment || p->length % req.alignment ||
-                p->start + p->length > req.size || p->region->base + p->offset + p->length > p->region->bytes)
+                p->start + p->length > req.size || p->offset + p->length > p->region->bytes)
                 return VK_ERROR_INITIALIZATION_FAILED;
             placed += p->length;
             end = p->start + p->length;
@@ -574,8 +574,8 @@ static int allocate_local(Compute *c) {
             }
             if (k == c->placement_count) break;
             Placement *p = &c->placements[k];
-            binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = p->length, .memory = p->region->memory,
-                                              .memoryOffset = p->region->base + p->offset};
+            binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = p->length, .memory = p->region->memories[p->region->current],
+                                              .memoryOffset = p->offset};
             at = start + p->length;
         }
         VkSparseBufferMemoryBindInfo buffer = {.buffer = c->local_buffer, .bindCount = n, .pBinds = binds};
@@ -597,6 +597,14 @@ static int allocate_local(Compute *c) {
     return VK_SUCCESS;
 fail:
     return rc;
+}
+
+// Memory of the region's size and type.
+static VkResult allocate_region(Compute *c, CitriRegion *r, VkDeviceMemory *memory) {
+    VkResult rc = check_budget(c, r->type, r->bytes);
+    if (rc != VK_SUCCESS) return rc;
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r->bytes, .memoryTypeIndex = r->type};
+    return vkAllocateMemory(r->device, &alloc, NULL, memory);
 }
 
 /* A region for arenas of c's device, checked against the VRAM budget. Its
@@ -623,21 +631,23 @@ int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out) {
     while (i < mem.memoryTypeCount && (!(bits & (1u << i)) ||
            !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
     if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
-    if ((rc = check_budget(c, i, bytes)) != VK_SUCCESS) return rc;
     CitriRegion *r = calloc(1, sizeof(*r));
     if (!r) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bytes, .memoryTypeIndex = i};
-    if ((rc = vkAllocateMemory(c->device, &alloc, NULL, &r->memory)) != VK_SUCCESS) { free(r); return rc; }
     r->device = c->device;
     r->bytes = bytes;
     r->type = i;
+    r->count = 1;
+    r->memories = calloc(1, sizeof(*r->memories));
+    rc = r->memories ? allocate_region(c, r, r->memories) : VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (rc != VK_SUCCESS) { free(r->memories); free(r); return rc; }
     *out = r;
     return VK_SUCCESS;
 }
 
 void citri_region_free(CitriRegion *r) {
     if (!r) return;
-    vkFreeMemory(r->device, r->memory, NULL);
+    for (uint32_t i = 0; i < r->count; ++i) vkFreeMemory(r->device, r->memories[i], NULL);
+    free(r->memories);
     free(r->users);
     free(r);
 }
@@ -658,7 +668,7 @@ static VkResult bind_region_users(CitriRegion *r, VkDeviceMemory memory) {
                 Placement *p = &c->placements[k];
                 if (p->region != r) continue;
                 binds[n++] = (VkSparseMemoryBind){.resourceOffset = p->start, .size = p->length, .memory = memory,
-                                                  .memoryOffset = memory ? r->base + p->offset : 0};
+                                                  .memoryOffset = memory ? p->offset : 0};
                 ++infos[u].bindCount;
             }
         }
@@ -672,43 +682,47 @@ static VkResult bind_region_users(CitriRegion *r, VkDeviceMemory memory) {
 /* Frees the region's memory once the queue is idle; its users must not run
  * until citri_region_acquire gives it memory again. */
 int citri_region_release(CitriRegion *r) {
-    if (!r->memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDeviceMemory *memory = &r->memories[r->current];
+    if (!*memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult rc = vkQueueWaitIdle(r->users[0]->queue);
     if (rc == VK_SUCCESS) rc = bind_region_users(r, VK_NULL_HANDLE);
     if (rc != VK_SUCCESS) return rc;
-    vkFreeMemory(r->device, r->memory, NULL);
-    r->memory = VK_NULL_HANDLE;
+    vkFreeMemory(r->device, *memory, NULL);
+    *memory = VK_NULL_HANDLE;
     return VK_SUCCESS;
 }
 
 /* New memory for a released region, checked against the VRAM budget and
  * bound where the old was. Its contents are undefined: users restore them. */
 int citri_region_acquire(CitriRegion *r) {
-    if (r->memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult rc = check_budget(r->users[0], r->type, r->bytes);
-    if (rc != VK_SUCCESS) return rc;
-    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r->bytes, .memoryTypeIndex = r->type};
+    if (r->memories[r->current] || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
     VkDeviceMemory memory;
-    if ((rc = vkAllocateMemory(r->device, &alloc, NULL, &memory)) != VK_SUCCESS) return rc;
+    VkResult rc = allocate_region(r->users[0], r, &memory);
+    if (rc != VK_SUCCESS) return rc;
     if ((rc = bind_region_users(r, memory)) != VK_SUCCESS) { vkFreeMemory(r->device, memory, NULL); return rc; }
-    r->memory = memory;
+    r->memories[r->current] = memory;
     return VK_SUCCESS;
 }
 
-/* Binds every user's ranges to the memory base bytes into the region, once the
+/* Another memory of the region's size, checked against the VRAM budget, for
+ * citri_region_select. */
+int citri_region_add(CitriRegion *r) {
+    if (!r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDeviceMemory *memories = realloc(r->memories, (r->count + 1) * sizeof(*memories));
+    if (!memories) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    r->memories = memories;
+    VkResult rc = allocate_region(r->users[0], r, &memories[r->count]);
+    if (rc == VK_SUCCESS) ++r->count;
+    return rc;
+}
+
+/* Binds every user's ranges to the region's memory of this index, once the
  * queue is idle: the same arenas with other contents there. */
-int citri_region_select(CitriRegion *r, uint64_t base) {
-    if (!r->memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
-    for (uint32_t u = 0; u < r->user_count; ++u)
-        for (uint32_t k = 0; k < r->users[u]->placement_count; ++k) {
-            Placement *p = &r->users[u]->placements[k];
-            if (p->region == r && base + p->offset + p->length > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
-        }
-    VkDeviceSize before = r->base;
+int citri_region_select(CitriRegion *r, uint32_t index) {
+    if (index >= r->count || !r->memories[index] || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult rc = vkQueueWaitIdle(r->users[0]->queue);
-    if (rc != VK_SUCCESS) return rc;
-    r->base = base;
-    if ((rc = bind_region_users(r, r->memory)) != VK_SUCCESS) r->base = before;
+    if (rc == VK_SUCCESS) rc = bind_region_users(r, r->memories[index]);
+    if (rc == VK_SUCCESS) r->current = index;
     return rc;
 }
 
