@@ -1,6 +1,6 @@
 # Citri with Muse Glimmer 1.5 on the RX 7900 XTX
 
-These measurements were taken on the `muse-glimmer` branch, from which this engine repository was split, on one Radeon RX 7900 XTX (24 GB) with Meta's Muse Glimmer 1.5 30B in INT4 (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.69 GB), its DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) and its vision projector (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`), with glslc from shaderc 2023.8 and Linux 6.11. "Strata's frozen prompts" and "The server" were measured with Mesa 26.2.4 (RADV, Ubuntu 26.04's package, in a container), the other sections with Mesa 25.2.8 (Ubuntu 24.04's package) unless they say otherwise. The model's own data types run throughout: int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V and 4-bit full-attention K/V.
+These measurements were taken on the `muse-glimmer` branch, from which this engine repository was split, on one Radeon RX 7900 XTX (24 GB) with Meta's Muse Glimmer 1.5 30B in INT4 (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.69 GB), its DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) and its vision projector (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`), with glslc from shaderc 2023.8 and Linux 6.11. No monitor was connected to the card, and Citri ran on its graphics queue. With one connected, it uses a compute queue by default, which was 2 to 3% slower in both prefill and decode (`77b6771`). "Strata's frozen prompts" and "The server" were measured with Mesa 26.2.4 (RADV, Ubuntu 26.04's package, in a container), the other sections with Mesa 25.2.8 (Ubuntu 24.04's package) unless they say otherwise. The model's own data types run throughout: int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V and 4-bit full-attention K/V.
 
 ## Build and use
 
@@ -47,6 +47,19 @@ done
 ```
 
 `--temperature 0` runs once, greedily, for comparing outputs (`--expect`).
+
+### Smaller quantizations
+
+The same Python prompt with two smaller quantizations and Meta's INT4 drafter, at `d8024e4`. These are the means of six replies, against 20 above, so differences of a few percent in decode mean nothing.
+
+| Model | Mesa | Prefill (DFlash2) | Decode (DFlash2) |
+| --- | --- | ---: | ---: |
+| unsloth's UD-IQ2_XXS | 25.2.8 | 1,182 | 181 |
+| unsloth's UD-IQ2_XXS | 26.2.4 | 1,083 | 169 |
+| Ora 3.1bpw | 25.2.8 | 1,188 | 173 |
+| Ora 3.1bpw | 26.2.4 | 1,047 | 167 |
+
+With Mesa 26.2.4, they decode about as fast as INT4 (172.1) and prefill 27 to 30% slower (1,488). Before #41, they decoded at 118 to 128 tokens/s, and Ora prefilled at 790 (Mesa 25.2.8) and 741 (26.2.4).
 
 ## The server
 
