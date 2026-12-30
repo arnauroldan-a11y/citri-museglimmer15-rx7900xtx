@@ -2,6 +2,7 @@ require 'minitest/autorun'
 require 'minitest/mock'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/native'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_sampling'
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_chat'
 
 class MuseSamplingTest < Minitest::Test
   Model = Struct.new(:metadata)
@@ -56,5 +57,53 @@ class MuseSamplingTest < Minitest::Test
     assert_same same, same.for_generation(:vocab, [])
     assert Citri::Engine::MuseGlimmer15::RX7900XTX::MuseSampling.new(model: MODEL, temperature: 0, reasoning_temperature: 0).greedy_throughout?
     refute Citri::Engine::MuseGlimmer15::RX7900XTX::MuseSampling.new(model: MODEL, temperature: 0, reasoning_temperature: 0.5).greedy_throughout?
+  end
+
+  # Tokens of one byte each, some longer ones and the marks.
+  class Tokens
+    LONG = ['shell', '=self', '">\n', 'write', '.write'].freeze
+    MARKS = %w[<|message|> <|eom|> <|eot|> <|start|>].freeze
+    def self.size = 256+LONG.size+MARKS.size+1
+    def self.id(text) = MARKS.include?(text) ? 256+LONG.size+MARKS.index(text) : LONG.include?(text) ? 256+LONG.index(text) : text.ord
+    def self.piece(id) = id < 256 ? [id].pack('C') : LONG[id-256].to_s.b
+  end
+
+  # Candidates as the GPU gives them, of logits that are -id unless given.
+  def draw(settings, logits, count: 4, full: true)
+    all = Array.new(Tokens.size) { |id| -10.0-id }
+    logits.each { |text, value| all[Tokens.id(text)] = value }
+    row = all.each_with_index.max_by(count) { |v, _| v }.flat_map { |v, id| [id, v] }.pack('L<e'*count)
+    read = 0
+    id = settings.sample(row, Random.new(1)) { read += 1; full ? all.pack('e*') : flunk('read all logits') }
+    [id, read]
+  end
+
+  def test_a_refused_token_is_drawn_again
+    m = Citri::Engine::MuseGlimmer15::RX7900XTX
+    tools = %w[write shell].map { |name| {'type'=>'function', 'function'=>{'name'=>name}} }
+    chat = m::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], tools, 'auto', {'reasoning_effort'=>'low'})
+    marks = ->(_, text, *) { [Tokens.id(text)] }
+    m::Vocab.stub(:tokens, marks) { m::Vocab.stub(:piece, ->(_, id) { Tokens.piece(id) }) { m::Vocab.stub(:size, Tokens.size) do
+      after = lambda do |text, **options|
+        settings = m::MuseSampling.new(model: MODEL, **options).keep_to(chat.call_format, m::TokenIds.new(:vocab)).for_generation(:vocab, [])
+        text.split(/(<\|\w+\|>)/).reject(&:empty?).flat_map { |t| Tokens::MARKS.include?(t) ? [t] : t.chars }.reduce(settings) { |s, t| s.after_token(Tokens.id(t)) }
+      end
+      [{temperature: 0}, {temperature: 1}].each do |options|
+        # Accepted: nothing else is read.
+        assert_equal [Tokens.id('write'), 0], draw(after.(' to=', **options), {'write'=>99}, full: false)
+        # The next likeliest candidate, or if none is accepted, a token from outside the candidates.
+        assert_equal [Tokens.id('<|message|>'), 1], draw(after.(' to=write', **options), {'.write'=>99, '<|message|>'=>50})
+        assert_equal [Tokens.id('shell'), 1], draw(after.(' to=', **options), {'x'=>99, 'y'=>98, 'z'=>97, 'q'=>96, 'shell'=>50})
+        # A value may end the message, but nothing else goes on after its tag.
+        value = " to=shell<|message|><atem:function_calls>\n<atem:invoke name=\"shell\">\n<atem:parameter name=\"command\">ls"
+        assert_equal [Tokens.id('<|eom|>'), 0], draw(after.(value, **options), {'<|eom|>'=>99}, full: false)
+        assert_equal [Tokens.id('<'), 1], draw(after.(value+'</atem:parameter>', **options), {'<|eom|>'=>99, 'a'=>98, '<'=>50})
+      end
+      # Top-k counts accepted tokens.
+      assert_equal Tokens.id('shell'), draw(after.(' to=', temperature: 9, top_k: 1), {'x'=>99, 'shell'=>50, 'write'=>49}).first
+      # Without a format, any token goes.
+      free = m::MuseSampling.new(model: MODEL, temperature: 0).keep_to(nil, nil)
+      assert_same free, free.for_generation(:vocab, [])
+    end } }
   end
 end

@@ -41,7 +41,6 @@ The main options are:
 - `--draft FILE`, `--mmproj FILE`: use a local drafter or vision projector.
 - `--disable-draft`, `--disable-vision`: run without speculative decoding or image input.
 - `--chat-template-kwargs JSON`: set variables of the model's chat template; a request's `chat_template_kwargs` override them. For example, the system message starts with today's date, so a conversation is read again from its beginning after midnight; `'{"current_date":""}'` leaves the date out.
-- `--enable-tolerant-tool-calls`: rescue broken function calls where possible, if they sometimes come back as text.
 
 `citri --engine MuseGlimmer15/RX7900XTX --help` lists all options.
 
