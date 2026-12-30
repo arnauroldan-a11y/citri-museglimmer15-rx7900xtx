@@ -2,6 +2,7 @@ require_relative 'base'
 require 'json'
 require 'securerandom'
 require_relative 'chat'
+require_relative 'muse_call_format'
 require_relative 'muse_sampling'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
@@ -115,54 +116,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       text << '<|start|>assistant'
     end
 
-    # A function call from the body of a message to a tool recipient, or nil
-    # when it does not parse or names no known function. A name that differs
-    # from the recipient's only in its namespace (to=shell with "shell.shell"
-    # or "functions.shell") takes the recipient's: the header and the body
-    # name the same tool. llama.cpp's grammar writes the recipient's name there.
-    def parse_call(text, recipient = nil)
+    # What the reply must keep to for parse_call to read its calls (see
+    # MuseCallFormat), or nil without tools.
+    def call_format
+      MuseCallFormat.start(@schemas.keys.to_h { |name| [header(name).b, attribute(name).b] }) unless @tools.empty?
+    end
+
+    # The function call in the body of a message to a tool, or nil when it
+    # does not parse or names no known function.
+    def parse_call(text)
       match = %r{\A\s*<atem:function_calls>\s*<atem:invoke name="([^"]*)">\s*(.*?)\s*</atem:invoke>\s*</atem:function_calls>\s*\z}m.match(text)
       return unless match
       name = unescape(match[1])
-      name = recipient if !@schemas.key?(name) && @schemas.key?(recipient) && name.split('.').last == recipient.split('.').last
       return unless @schemas.key?(name)
-      args, rest = arguments(name, match[2], %r{\A<atem:parameter name="([^"]*)">(.*?)</atem:parameter>\s*}m)
+      args, rest = arguments(name, match[2])
       function_call(name, args) if rest.empty?
-    end
-
-    QUOTED = %q{(?:"([^"]*)"|'([^']*)')}
-    INVOKE = /<\s*atem\s*:\s*invoke(?:(?:\s+name)?\s*=\s*#{QUOTED})?\s*>\s*/
-    INVOKE_END = %r{\A<\s*/\s*atem\s*:\s*invoke\s*>}
-    PARAMETER = %r{\A<\s*atem\s*:\s*parameter\s+name\s*=\s*#{QUOTED}\s*>(.*?)<\s*/\s*atem\s*:\s*parameter\s*>\s*}m
-    BLOCK_TAG = %r{\s*<\s*/?\s*atem\s*:\s*function_calls\s*>\s*}
-    # A block that ends with the call's closing tag again, not its own.
-    BLOCK_END = %r{\A\s*<\s*/\s*atem\s*:\s*invoke\s*>\s*\z}
-    # Any other tag, or the start of one at the end of the text.
-    OTHER_TAG = %r{<\s*/?\s*(?:atem\s*:|(?:a(?:t(?:em?)?)?)?\z)}
-
-    # The function calls of a message to RECIPIENT that parse_call refuses,
-    # and the text around them: several calls, spaces inside tags, single
-    # quotes, names that differ from a tool's in their namespace, calls with
-    # no name, which take the recipient's, <atem:invoke="name">, and a block
-    # closed by a second </atem:invoke>. Nil unless every call in the
-    # message is complete and names a known function, so that no call is lost
-    # and none runs with part of its arguments. After a broken parameter,
-    # values cannot be told from tags, so none is skipped.
-    def parse_calls(text, recipient = nil)
-      calls, around, rest = [], +'', text
-      while (invoke = INVOKE.match(rest))
-        around << invoke.pre_match
-        name = resolve_name(invoke[1] || invoke[2] || recipient)
-        return unless name
-        args, rest = arguments(name, invoke.post_match, PARAMETER)
-        return unless (closing = INVOKE_END.match(rest))
-        calls << function_call(name, args)
-        rest = closing.post_match
-      end
-      # A value cut short at a tag inside it leaves </atem:parameter> here too.
-      rest = '' if around.scan(BLOCK_TAG).size == 1 && rest.match?(BLOCK_END)
-      around = (around << rest).gsub(BLOCK_TAG, "\n").strip
-      [calls, around] unless calls.empty? || around.match?(OTHER_TAG)
     end
 
     # Python's json.dumps with its default separators, as the template's
@@ -178,13 +146,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     private
 
-    # The arguments that TEXT starts with, as PARAMETER matches them, and the
-    # text after them.
-    def arguments(name, text, parameter)
+    PARAMETER = %r{\A<atem:parameter name="([^"]*)">(.*?)</atem:parameter>\s*}m
+
+    # The arguments that TEXT starts with, and the text after them.
+    def arguments(name, text)
       args = {}
-      while (param = parameter.match(text))
-        *key, val = param.captures
-        key = unescape(key.compact.first)
+      while (param = PARAMETER.match(text))
+        key, val = unescape(param[1]), param[2]
         schema = @schemas.fetch(name)[key]
         if schema.is_a?(Hash) && schema['type'] && schema['type'] != 'string'
           begin
@@ -197,18 +165,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         text = param.post_match
       end
       [args, text]
-    end
-
-    # A tool name as written, resolved against the known tools: exact, the
-    # bare name of a namespaced tool or the reverse, or a unique suffix.
-    # Nil when nothing or more than one tool matches.
-    def resolve_name(written)
-      return unless written
-      name = unescape(written)
-      return name if @schemas.key?(name)
-      hits = @schemas.keys.select { |k| k == name.split('.').last || name == k.split('.').last }
-      hits = @schemas.keys.select { |k| k.end_with?(".#{name}") || name.end_with?(".#{k}") } if hits.empty?
-      hits.first if hits.size == 1
     end
 
     def function_call(name, args)

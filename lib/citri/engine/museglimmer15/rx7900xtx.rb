@@ -30,7 +30,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--min-p P' => 'Minimum probability relative to the most likely token (default 0)',
       '--presence-penalty N' => 'Presence penalty for recent tokens (default 0)',
       '--repetition-penalty N' => 'Repetition penalty for recent tokens (default 1)',
-      '--enable-tolerant-tool-calls' => 'Rescue broken function calls where possible (default: return them as text)',
+      '--enable-tolerant-tool-calls' => 'Deprecated, has no effect: function calls are kept to a form that can be read',
       '--parallel N' => 'Requests that take turns; more wait (default 1)',
       '--gpu-sessions N' => 'Sessions kept in GPU memory (default: as many as fit beside the image encoder)',
       '--cache-sessions N' => 'Deprecated, has no effect: --cache-size alone limits the prompt cache',
@@ -48,13 +48,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, chat_template_kwargs: {}, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, parallel: 1, gpu_sessions: nil, cache_sessions: nil, cache_storage: :ram, cache_size: 4096,
-                 tolerant_tool_calls: false, recode: nil, share_drafter: false)
+                 tolerant_tool_calls: nil, recode: nil, share_drafter: false)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
-    raise ArgumentError, 'tolerant-tool-calls must be enabled or disabled' unless [true, false].include?(tolerant_tool_calls)
-    @tolerant_tool_calls = tolerant_tool_calls
     raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
     model, draft, mmproj, recode = Models.resolve(model, draft, vision, mmproj, recode)
     gpu_index = integer('gpu', gpu) if gpu
@@ -74,6 +72,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     gpu_sessions = integer('gpu-sessions', gpu_sessions) if gpu_sessions
     raise ArgumentError, 'gpu-sessions must be positive' if gpu_sessions && !gpu_sessions.positive?
     warn 'warning: --cache-sessions is deprecated and has no effect; --cache-size limits the prompt cache' if cache_sessions
+    warn 'warning: --enable-tolerant-tool-calls is deprecated and has no effect; function calls are kept to a form that can be read' if tolerant_tool_calls
     storage = cache_storage.to_sym
     raise ArgumentError, 'cache-storage must be file or ram' unless %i[file ram].include?(storage)
     budget = integer('cache-size', cache_size)
@@ -91,6 +90,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @model_id = model_id || @model.metadata.fetch('general.name', File.basename(model, '.gguf'))
     @draft = draft
     @vocab = Vocab.open(model)
+    @token_ids = TokenIds.new(@vocab)
     specials = Vocab.specials(@vocab)
     @special_sizes = specials.to_h { |id, text, _| [id, text.bytesize] }
     # Longest first, the order in which llama.cpp matches them.
@@ -200,6 +200,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
     sampling = MuseSampling.new(model: @model, draft: @draft, **@sampling_options.merge(request.sampling))
     conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), kwargs) if request.chat
+    sampling.keep_to(conversation.call_format, @token_ids) if conversation
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
     return Prepared.new(Vocab.tokens(@vocab, text), sampling, nil, {}) unless request.chat
@@ -229,27 +230,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     finish = lambda do
       if call_bytes
         body = call_bytes.force_encoding('UTF-8').scrub
-        if (call = conversation.parse_call(body, call_recipient))
-          body = ''
-          found = [call]
-        elsif @tolerant_tool_calls
-          found, body = conversation.parse_calls(body, call_recipient) || [[], body]
+        if (call = conversation.parse_call(body))
+          yield :tool_calls, [call.merge(index: calls)]
+          calls += 1
         else
-          found = []
-        end
-        # A call cut off by the token limit is not the model's mistake.
-        if found.empty? && timings.predicted_n < limit
-          request.errors.puts "unreadable call to #{call_recipient}, returned as text: #{body.inspect}" \
-                              "#{' (--enable-tolerant-tool-calls can rescue some broken calls)' unless @tolerant_tool_calls}"
-        end
-        if found.empty? || !body.empty?
+          # A call cut off by the token limit is not the model's mistake.
+          if timings.predicted_n < limit
+            request.errors.puts "unreadable call to #{call_recipient}, returned as text: #{body.inspect}"
+          end
           content = text.call(:content)
           throw :stop, 'stop' unless content.write(body)
           content.finish
-        end
-        found.each do |tool_call|
-          yield :tool_calls, [tool_call.merge(index: calls)]
-          calls += 1
         end
         call_bytes = nil
       end

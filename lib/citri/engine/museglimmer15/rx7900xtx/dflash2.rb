@@ -110,15 +110,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     private_class_method :grow
 
     # The token after the anchor, drawn from the target, and those after it
-    # along the branches: the rows accepted and the token after them.
+    # along the branches: the rows accepted and the token after them. The block
+    # gives the logits of all tokens in a row, if the sampling needs them.
     def self.follow(ids,parents,rows,sampling,rng)
       path = []
       row = 0
-      id = sampling.sample(rows[row],rng)
+      id = sampling.sample(rows[row],rng) { yield row }
       while (row = (1..ids.size).find { |r| parents[r] == row && ids[r-1] == id })
         path << row
         sampling = sampling.after_token(id)
-        id = sampling.sample(rows[row],rng)
+        id = sampling.sample(rows[row],rng) { yield row }
       end
       [path,id,sampling]
     end

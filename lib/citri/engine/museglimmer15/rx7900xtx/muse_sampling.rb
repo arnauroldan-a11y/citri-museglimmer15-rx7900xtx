@@ -63,10 +63,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
        strength, RECIPIENTS].join("\n\n")
     end
 
+    # Keeps the reply to a MuseCallFormat, whose first state is format (nil
+    # for any reply). token_ids: the model's TokenIds.
+    def keep_to(format, token_ids)
+      @format, @token_ids = format, token_ids
+      self
+    end
+
     # The reasoning temperature applies to messages addressed to "self". A
     # message's header, up to <|message|>, names its recipient.
     def for_generation(vocab, ids)
-      return self if @reasoning_temperature.nil? || @reasoning_temperature == @temperature
+      return self if @format.nil? && (@reasoning_temperature.nil? || @reasoning_temperature == @temperature)
       dup.track(vocab)
     end
 
@@ -74,12 +81,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @vocab = vocab
       @marks = %w[<|message|> <|eom|> <|eot|> <|start|>].to_h { |t| [Vocab.tokens(vocab, t, true, false).fetch(0), t] }
       @answer_temperature = @temperature
+      @reasoning_temperature ||= @temperature
       @header = +''
       self
     end
 
     def after_token(id)
       return self unless @vocab
+      @format &&= @format.after(token(id))
       case @marks[id]
       when '<|message|>'
         @temperature = @header&.match?(/\bto=self\b/) ? @reasoning_temperature : @answer_temperature
@@ -93,6 +102,37 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       self
     end
 
+    # A token that the format refuses is drawn again among those it accepts,
+    # as llama.cpp does with a grammar, so that the format has no effect on a
+    # reply that keeps to it. The block gives the logits of all tokens.
+    def sample(row, rng)
+      id = super
+      return id if @format.nil? || @format.after(token(id))
+      logits = yield.unpack('e*')
+      ids = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).map(&:first)
+      ids |= @format.expected.flat_map { |t| t.is_a?(Symbol) ? [@marks.key(t.name)] : @token_ids.fetch(t) }
+      ids = ids.select { |i| @format.after(token(i)) }.sort_by { |i| -logits[i] }.first(@top_k)
+      Sampling.draw(Sampling.distribution(ids, logits.values_at(*ids), @temperature, @top_p, @min_p), rng)
+    end
+
+    # A token as MuseCallFormat takes it.
+    private def token(id)
+      return @marks[id].to_sym if @marks.key?(id)
+      text = Vocab.piece(@vocab, id)
+      text.empty? ? :special : text
+    end
+
     def greedy_throughout? = [@answer_temperature || @temperature, @reasoning_temperature || @temperature].all?(&:zero?)
+  end
+
+  # The tokens of each text, from a table made when it is first needed.
+  class TokenIds
+    def initialize(vocab) = @vocab = vocab
+
+    # The tokens with this text, none if there is no such token.
+    def fetch(text)
+      @ids ||= Vocab.size(@vocab).times.group_by { |id| Vocab.piece(@vocab, id) }
+      @ids.fetch(text.b, [])
+    end
   end
 end

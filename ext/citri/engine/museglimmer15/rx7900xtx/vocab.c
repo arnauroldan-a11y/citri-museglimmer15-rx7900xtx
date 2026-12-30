@@ -100,6 +100,10 @@ static VALUE specials(VALUE self, VALUE model) {
     return result;
 }
 
+static VALUE size(VALUE self, VALUE model) {
+    return INT2NUM(llama_vocab_n_tokens(vocabulary(model)));
+}
+
 static VALUE eog(VALUE self, VALUE model, VALUE token) {
     return llama_vocab_is_eog(vocabulary(model), NUM2INT(token)) ? Qtrue : Qfalse;
 }
@@ -113,5 +117,6 @@ void citri_init_vocab(VALUE citri) {
     rb_define_singleton_method(mod, "tokens", tokens, -1);
     rb_define_singleton_method(mod, "specials", specials, 1);
     rb_define_singleton_method(mod, "piece", piece, 2);
+    rb_define_singleton_method(mod, "size", size, 1);
     rb_define_singleton_method(mod, "eog?", eog, 2);
 }
