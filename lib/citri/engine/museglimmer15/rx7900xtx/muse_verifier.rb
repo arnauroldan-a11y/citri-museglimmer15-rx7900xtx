@@ -251,7 +251,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # SharedRegion, region:). ring: positions of the feature ring that keeps
     # the taps' rows for a later injection (see ring_store). slots: the
     # SessionSlots, if there are several.
-    def self.open(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, gpu_index: nil, lifetime: nil, graphs: nil,
+    def self.open(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, gpu_index: nil, graphics_queue: false, lifetime: nil, graphs: nil,
                   region: nil, ring: nil, slots: nil)
       graphs ||= MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates)
       rows = Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
@@ -262,7 +262,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         else
           graph = graphs.fetch(active.size)
           previous = [active.last[1], active.last[0].output] unless active.empty?
-          graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: graph == graphs.last,
+          graph.run(resident: true, previous: previous, gpu_index: gpu_index, graphics_queue: graphics_queue, readback: graph == graphs.last,
                     lifetime: lifetime, region: [region, slots]) do |ctx, arena, name|
             bind.call(active + [[graph, ctx, arena]], name)
           end

@@ -71,7 +71,7 @@ vk.open(8 * mib, shader) do |a, arena_a|
     check.call('after release and acquire, restore_image brings back the kept range', arena_a[2 * mib, mib] == 'A' * mib)
     check.call("A's own bytes survive the release",
                arena_a[0, 2 * mib] == 'A' * (2 * mib) && arena_a[3 * mib, mib] == 'A' * mib)
-    puts "PCI address #{vk.pci_address(a)}"
+    puts "PCI address #{vk.pci_address(nil)}"
   end
   vk.free_region(region)
 end

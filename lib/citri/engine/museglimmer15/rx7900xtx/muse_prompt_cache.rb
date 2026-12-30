@@ -92,9 +92,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # the GPU holds, by default as many as fit beside the image encoder; one
     # if the drafter shares memory.
     def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil, share_drafter: false,
-                   build: nil, gpu_sessions: nil, **options)
+                   build: nil, gpu_sessions: nil, graphics_queue: false, **options)
       super(capacity, **options)
-      @gpu_sessions = gpu_sessions
+      @gpu_sessions, @graphics_queue = gpu_sessions, graphics_queue
       @model, @vocab, @gpu_index, @images, @image_token = model, vocab, gpu_index, images, image_token
       @draft_model = GGUF.new(draft) if draft
       @share_drafter = share_drafter && !!draft
@@ -174,7 +174,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                 end
       taps = @draft_model ? @draft_model.metadata.fetch('dflash.target_layers') : []
       MuseVerifier.open(@model, @capacity, taps: taps, batch: MuseGlimmer::RING_SLACK,
-                        gpu_index: @gpu_index, lifetime: @lifetime, graphs: graphs, region: (@region if @share_drafter),
+                        gpu_index: @gpu_index, graphics_queue: @graphics_queue, lifetime: @lifetime, graphs: graphs, region: (@region if @share_drafter),
                         ring: (window if @share_drafter), slots: @slots) do |target|
         @target = target
         target.set_images(@images, @image_token) if @images
@@ -192,7 +192,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       @slots&.use(0)
       if @images
-        @vram = VRAMCounter.new(Compute.pci_address(@target.context))
+        @vram = VRAMCounter.new(Compute.pci_address(@gpu_index))
         @images.gpu_address = @vram.address
         @images.gate = method(:make_room)
       end

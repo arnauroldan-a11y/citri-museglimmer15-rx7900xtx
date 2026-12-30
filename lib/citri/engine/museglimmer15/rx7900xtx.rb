@@ -14,6 +14,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--disable-recode' => 'Run a main model whose Q4_K matrices cannot be recoded for the faster kernels (default: the preset\'s)',
       '--context-size N' => 'Context capacity in tokens (default 262144, or less to fit in GPU memory)',
       '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)',
+      '--enable-graphics-queue' => 'Run on the graphics queue: about 2% faster, but a desktop on the same GPU stutters',
+      '--disable-graphics-queue' => 'Run on a compute queue (default: if a monitor is connected to the GPU)',
       '--draft FILE' => 'Use this DFlash drafter GGUF (default: the preset\'s)',
       '--disable-draft' => 'Decode without a drafter',
       '--mmproj FILE' => 'Accept images, encoded with this vision projector GGUF (default: the preset\'s)',
@@ -48,12 +50,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, chat_template_kwargs: {}, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, parallel: 1, gpu_sessions: nil, cache_sessions: nil, cache_storage: :ram, cache_size: 4096,
-                 tolerant_tool_calls: nil, recode: nil, share_drafter: false)
+                 tolerant_tool_calls: nil, recode: nil, graphics_queue: nil, share_drafter: false)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
     raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
+    raise ArgumentError, 'graphics-queue must be enabled or disabled' unless [nil, true, false].include?(graphics_queue)
     model, draft, mmproj, recode = Models.resolve(model, draft, vision, mmproj, recode)
     gpu_index = integer('gpu', gpu) if gpu
     raise ArgumentError, 'GPU index must be nonnegative' if gpu_index&.negative?
@@ -98,6 +101,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @message_start, @message_body, @message_end, @turn_end = %w[<|start|> <|message|> <|eom|> <|eot|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
+    graphics_queue = graphics_queue?(gpu_index) if graphics_queue.nil?
     build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
     if build.share && (@parallel > 1 || (gpu_sessions || 1) > 1)
       raise ArgumentError, "#{@parallel > 1 ? '--parallel' : '--gpu-sessions'} above 1 needs a drafter that stays in GPU memory: " \
@@ -106,7 +110,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, ram_mib: budget, storage: storage,
                                  images: @images, image_token: @image_token, share_drafter: build.share, build: build,
-                                 gpu_sessions: gpu_sessions)
+                                 gpu_sessions: gpu_sessions, graphics_queue: graphics_queue)
     @cache.allocate(@defaults)
     unless gpu_sessions || build.share
       warn "sessions in GPU memory: #{@cache.resident_sessions}, #{@cache.session_bytes / 2**20} MiB each"
@@ -122,6 +126,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   end
 
   DEFAULT_CONTEXT = 262_144
+
+  # Whether to run on the graphics queue when no option says so: only if no
+  # monitor is connected to the GPU, as a desktop would stutter.
+  def graphics_queue?(gpu_index)
+    case Compute.monitor?(Compute.pci_address(gpu_index))
+    when false
+      warn 'GPU queue: graphics, as no monitor is connected (--disable-graphics-queue if a desktop on this GPU stutters)'
+      return true
+    when true
+      warn 'GPU queue: compute, as a monitor is connected (--enable-graphics-queue is about 2% faster, but the desktop stutters)'
+    else
+      warn 'GPU queue: compute, as Linux does not tell whether a monitor is connected'
+    end
+    false
+  end
+  private :graphics_queue?
 
   # The graphs that fit any request (MusePromptCache.plan), with a warning
   # when the drafter shares GPU memory or the context is smaller than asked.
