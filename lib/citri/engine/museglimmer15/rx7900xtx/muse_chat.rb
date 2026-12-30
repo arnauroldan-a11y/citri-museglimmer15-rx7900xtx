@@ -2,6 +2,7 @@ require_relative 'base'
 require 'json'
 require 'securerandom'
 require_relative 'chat'
+require_relative 'muse_call_format'
 require_relative 'muse_sampling'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
@@ -113,6 +114,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
       end
       text << '<|start|>assistant'
+    end
+
+    # What the reply must keep to for parse_call to read its calls (see
+    # MuseCallFormat), or nil without tools.
+    def call_format
+      MuseCallFormat.start(@schemas.keys.to_h { |name| [header(name).b, attribute(name).b] }) unless @tools.empty?
     end
 
     # A function call from the body of a message to a tool recipient, or nil
