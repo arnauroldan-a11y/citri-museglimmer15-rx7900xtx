@@ -106,4 +106,29 @@ class MuseSamplingTest < Minitest::Test
       assert_same free, free.for_generation(:vocab, [])
     end } }
   end
+
+  # With tools active, a refused token gives its share of the draw to the
+  # accepted ones, and those keep the target's distribution among themselves.
+  def test_draws_with_tools_follow_the_target
+    m = Citri::Engine::MuseGlimmer15::RX7900XTX
+    tools = %w[write shell].map { |name| {'type'=>'function', 'function'=>{'name'=>name}} }
+    chat = m::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], tools, 'auto', {'reasoning_effort'=>'low'})
+    m::Vocab.stub(:tokens, ->(_, text, *) { [Tokens.id(text)] }) do
+      m::Vocab.stub(:piece, ->(_, id) { Tokens.piece(id) }) do
+        m::Vocab.stub(:size, Tokens.size) do
+          settings = m::MuseSampling.new(model: MODEL, temperature: 1, top_p: 1, top_k: 6, presence_penalty: 0)
+                       .keep_to(chat.call_format, m::TokenIds.new(:vocab)).for_generation(:vocab, [])
+          settings = ' to='.chars.reduce(settings) { |s, t| s.after_token(Tokens.id(t)) }
+          all = Array.new(Tokens.size) { |id| -10.0-id }
+          {'x'=>99, 'y'=>98, 'z'=>97, 'q'=>96, 'shell'=>50, 'write'=>49}.each { |text, value| all[Tokens.id(text)] = value }
+          row = all.each_with_index.max_by(6) { |v, _| v }.flat_map { |v, id| [id, v] }.pack('L<e'*6)
+          n = 20_000
+          draws = Array.new(n) { |i| settings.sample(row, i, 3) { all.pack('e*') } }.tally
+          assert_equal [Tokens.id('shell'), Tokens.id('write')].sort, draws.keys.sort
+          p_shell = 1.0/(1+Math.exp(-(50-49))) # at temperature 1
+          assert_in_delta p_shell, draws.fetch(Tokens.id('shell'))/n.to_f, 0.015
+        end
+      end
+    end
+  end
 end
