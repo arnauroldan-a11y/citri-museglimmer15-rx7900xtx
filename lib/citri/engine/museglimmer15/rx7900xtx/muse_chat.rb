@@ -122,16 +122,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       MuseCallFormat.start(@schemas.keys.to_h { |name| [header(name).b, attribute(name).b] }) unless @tools.empty?
     end
 
-    # A function call from the body of a message to a tool recipient, or nil
-    # when it does not parse or names no known function. A name that differs
-    # from the recipient's only in its namespace (to=shell with "shell.shell"
-    # or "functions.shell") takes the recipient's: the header and the body
-    # name the same tool. llama.cpp's grammar writes the recipient's name there.
-    def parse_call(text, recipient = nil)
+    # The function call in the body of a message to a tool, or nil when it
+    # does not parse or names no known function.
+    def parse_call(text)
       match = %r{\A\s*<atem:function_calls>\s*<atem:invoke name="([^"]*)">\s*(.*?)\s*</atem:invoke>\s*</atem:function_calls>\s*\z}m.match(text)
       return unless match
       name = unescape(match[1])
-      name = recipient if !@schemas.key?(name) && @schemas.key?(recipient) && name.split('.').last == recipient.split('.').last
       return unless @schemas.key?(name)
       args, rest = arguments(name, match[2])
       function_call(name, args) if rest.empty?

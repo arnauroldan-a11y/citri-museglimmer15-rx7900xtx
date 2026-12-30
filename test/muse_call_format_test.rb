@@ -41,7 +41,7 @@ class MuseCallFormatTest < Minitest::Test
   def test_accepted_calls_can_be_read
     call = CALL.sub('>ls', ">echo '<b>' && x\n")
     assert_nil refused(" to=shell<|message|>#{call % 'shell'}<|eom|>")
-    assert_equal({'command'=>"echo '<b>' && x\n"}, JSON.parse(chat.parse_call(call % 'shell', 'shell').dig(:function, :arguments)))
+    assert_equal({'command'=>"echo '<b>' && x\n"}, JSON.parse(chat.parse_call(call % 'shell').dig(:function, :arguments)))
   end
 
   # The calls that matthewlenz reported in #16, and others in their way.
@@ -62,7 +62,7 @@ class MuseCallFormatTest < Minitest::Test
     [call[0, call.index('command')+3], call[0, call.index('>ls')+2], call.sub('</atem:parameter>', '')].each do |cut|
       assert_nil refused(" to=shell<|message|>#{cut}<|eom|><|start|>assistant to=user<|message|>Hi<|eot|>"), cut
       assert_nil refused(" to=shell<|message|>#{cut}<|eot|>"), cut
-      assert_nil chat.parse_call(cut, 'shell')
+      assert_nil chat.parse_call(cut)
     end
     # Once closed, a value cannot go on; what remains of its tag is due.
     open = " to=shell<|message|>#{call[/.*>ls/m]}"

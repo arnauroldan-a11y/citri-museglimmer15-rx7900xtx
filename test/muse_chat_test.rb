@@ -74,18 +74,6 @@ class MuseChatTest < Minitest::Test
     assert_equal({'city'=>'New & York', 'days'=>3}, JSON.parse(call.dig(:function, :arguments)))
     assert_nil chat.parse_call(%(<atem:function_calls>\n<atem:invoke name="other">\n</atem:invoke>\n</atem:function_calls>))
     assert_nil chat.parse_call('not a call')
-    # A name that differs from the recipient's only in its namespace takes the recipient's.
-    %w[get_weather.get_weather functions.get_weather].each do |written|
-      call = chat.parse_call(block(invoke(written)), 'get_weather')
-      assert_equal ['get_weather', {'city'=>'Paris'}], [call.dig(:function, :name), JSON.parse(call.dig(:function, :arguments))]
-      assert_nil chat.parse_call(block(invoke(written)))
-    end
-    assert_nil chat.parse_call(block(invoke('get_weather.other')), 'get_weather')
-    assert_nil chat.parse_call(block(invoke('other.other')), 'other')
-    namespaced = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}],
-                                                                  [{'type'=>'function', 'function'=>{'name'=>'functions.get_time', 'parameters'=>WEATHER.dig('function', 'parameters')}}],
-                                                                  'auto', {'reasoning_effort'=>'low'})
-    assert_equal 'functions.get_time', namespaced.parse_call(block(invoke('get_time')), 'functions.get_time').dig(:function, :name)
   end
 
   def invoke(name = 'get_weather', city = 'Paris')
@@ -182,11 +170,8 @@ class MuseChatTest < Minitest::Test
     end
   end
 
-  # A name with the recipient's under a namespace is the recipient's, and what
-  # is not one readable call is text.
-  def test_calls_and_text_to_a_tool
-    choice = reply([0, BODY, 1], ['assistant to=get_weather', block(invoke('get_weather.get_weather'))], tools: [WEATHER])
-    assert_equal ['get_weather', 'tool_calls'], [choice.dig('message', 'tool_calls', 0, 'function', 'name'), choice['finish_reason']]
+  # What is not one readable call is text.
+  def test_text_to_a_tool
     body = "Two cities.\n#{block(invoke, invoke('get_weather', 'Rome'))}"
     choice = reply([0, BODY, 1], ['assistant to=get_weather', body], tools: [WEATHER])
     assert_equal [body, nil, 'stop'], [*choice['message'].values_at('content', 'tool_calls'), choice['finish_reason']]

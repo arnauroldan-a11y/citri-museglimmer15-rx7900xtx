@@ -230,7 +230,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     finish = lambda do
       if call_bytes
         body = call_bytes.force_encoding('UTF-8').scrub
-        if (call = conversation.parse_call(body, call_recipient))
+        if (call = conversation.parse_call(body))
           yield :tool_calls, [call.merge(index: calls)]
           calls += 1
         else
