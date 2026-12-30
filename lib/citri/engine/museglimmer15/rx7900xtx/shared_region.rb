@@ -92,7 +92,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # slot is in use, which means that the arenas are bound to its memory: what
   # the command buffers address stays the same. The target and the drafter keep
   # the rest of a session, in Ruby; they are the members.
+  #
+  # The K/V for the whole context is most of a slot (0.9 GiB of 1.0 with 262,144
+  # tokens), and few sessions need it, so past the first CHUNK positions a slot
+  # gets memory as its session grows (reserve) and gives it up when it holds a
+  # shorter one (trim). Startup still checks that all of it would fit.
   class SessionSlots
+    # Positions; a cache's chunk is whole pages (MuseGlimmer::PAGE_WORDS).
+    CHUNK = 16_384
+
+    # The bytes of a slot with all of its memory.
     def self.bytes(graphs) = graphs.sum { |g| spans(g).last }
 
     def self.spans(graph)
@@ -100,25 +109,55 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [first*4, (last-first)*4]
     end
 
-    # The slots, the one in use and the bytes of each.
-    attr_reader :count, :current, :bytes
+    # A graph's ranges (start and length) of chunk n, from 1. A page that two
+    # chunks share belongs to the earlier one, and one that a cache shares with
+    # what follows it, to chunk 0, the slot's fixed part.
+    def self.chunk(graph, n, capacity)
+      return [] if n*CHUNK >= capacity
+      page = MuseGlimmer::PAGE_WORDS*4
+      last = (n+1)*CHUNK >= capacity
+      graph.kv_ranges(n*CHUNK, [(n+1)*CHUNK, capacity].min).filter_map do |start, stop|
+        start = (start+page-1)/page*page
+        stop = last ? stop/page*page : (stop+page-1)/page*page
+        [start, stop-start] if stop > start
+      end
+    end
 
-    def initialize(graphs)
+    # The slots, the one in use, the bytes of a slot's fixed part and of all of
+    # it, and its chunks (by slot, as regions).
+    attr_reader :count, :current, :bytes, :full_bytes
+
+    def initialize(graphs, capacity)
       @graphs, @count, @current = graphs, 1, 0
-      @bytes = self.class.bytes(graphs)
+      @chunks = (1...(capacity+CHUNK-1)/CHUNK).map { |n| graphs.map { |g| self.class.chunk(g, n, capacity) } }
+      @fixed = graphs.each_with_index.map do |g, i|
+        start, length = self.class.spans(g)
+        cuts = [start, *@chunks.flat_map { |ranges| ranges[i] }.sort.flat_map { |at, n| [at, at+n] }, start+length]
+        cuts.each_slice(2).filter_map { |from, to| [from, to-from] if to > from }
+      end
+      @bytes = @fixed.flatten(1).sum(&:last)
+      @full_bytes = self.class.bytes(graphs)
+      @contexts = []
+      @held = [[]]
       @members = []
     end
 
     def place(graph, ctx, lifetime)
       raise ArgumentError, 'session slots need a lifetime' unless lifetime
-      start, length = self.class.spans(graph)
-      return if length.zero?
+      i = @graphs.index { |g| g.equal?(graph) }
+      return if i.nil? || @fixed[i].empty?
       unless @region
         region = @region = Compute.create_region(ctx, @bytes)
-        lifetime.defer { Compute.free_region(region) }
+        grown = @grown = Compute.create_region(ctx, @full_bytes, false)
+        lifetime.defer do
+          [region, grown, *@held.flatten].each { |r| Compute.free_region(r) }
+          @held.each(&:clear)
+        end
       end
-      before = @graphs.take_while { |g| !g.equal?(graph) }
-      Compute.check(Compute.place_in_region(ctx, @region, self.class.bytes(before), [start, length].pack('Q*')))
+      @contexts[i] = ctx
+      Compute.check(Compute.place_in_region(ctx, @region, @fixed.first(i).flatten(1).sum(&:last), @fixed[i].flatten.pack('Q*')))
+      ranges = @chunks.flat_map { |chunk| chunk[i] }
+      Compute.check(Compute.place_in_region(ctx, @grown, 0, ranges.flatten.pack('Q*'))) unless ranges.empty?
     end
 
     def keep(graph, ctx); end
@@ -129,6 +168,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def add
       return false unless Compute.add_region_memory(@region).zero?
       @count += 1
+      @held << []
       true
     end
 
@@ -137,8 +177,51 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       raise RangeError, "there is no session slot #{slot}" unless slot.between?(0, @count-1)
       @members.each { |member| member.leave_slot(@current) }
       Compute.check(Compute.select_region(@region, slot))
+      bind(0...[@held[@current].size, @held[slot].size].max, slot)
       @members.each { |member| member.enter_slot(slot) }
       @current = slot
+    end
+
+    # Memory for positions 0...positions of the slot in use.
+    def reserve(positions)
+      held = @held[@current]
+      wanted = [(positions+CHUNK-1)/CHUNK - 1, @chunks.size].min
+      return if held.size >= wanted
+      first = held.size
+      created = []
+      begin
+        created << Compute.create_region(@contexts.compact.first, @chunks[first+created.size].flatten(1).sum(&:last)) while first+created.size < wanted
+      rescue RuntimeError => e
+        created.each { |region| Compute.free_region(region) }
+        raise ArgumentError, "GPU memory is full: no memory for the K/V past #{first*CHUNK} tokens (#{e.message})"
+      end
+      held.concat(created)
+      bind(first...wanted, @current)
+    end
+
+    # Gives up what the slot in use holds past those positions and the chunk
+    # after them.
+    def trim(positions)
+      held = @held[@current]
+      kept = (positions+CHUNK-1)/CHUNK
+      return if held.size <= kept
+      freed = held.slice!(kept..)
+      bind(kept...kept+freed.size, @current)
+      freed.each { |region| Compute.free_region(region) }
+    end
+
+    private
+
+    # Binds chunks (of @chunks) to what the slot holds, if anything.
+    def bind(chunks, slot)
+      bindings = @contexts.each_with_index.flat_map do |ctx, i|
+        next [] unless ctx
+        chunks.flat_map do |n|
+          at = @chunks[n].first(i).flatten(1).sum(&:last)
+          @chunks[n][i].map { |start, length| [ctx, @held[slot][n], at, start, length].tap { at += length } }
+        end
+      end
+      Compute.check(Compute.bind_ranges(bindings))
     end
   end
 

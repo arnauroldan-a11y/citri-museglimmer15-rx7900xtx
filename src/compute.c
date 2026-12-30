@@ -643,8 +643,9 @@ static VkResult allocate_region(Compute *c, CitriRegion *r, VkDeviceMemory *memo
 
 /* A region for arenas of c's device, checked against the VRAM budget. Its
  * memory type suits plain and sparse arenas; alignment() gives the page that
- * placements must respect. */
-int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out) {
+ * placements must respect. One that is not backed has no memory, for ranges
+ * that citri_bind_ranges gives theirs later. */
+int citri_region_create(Compute *c, uint64_t bytes, int backed, CitriRegion **out) {
     VkResult rc;
     *out = NULL;
     if (!c->sparse) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -672,7 +673,7 @@ int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out) {
     r->type = i;
     r->count = 1;
     r->memories = calloc(1, sizeof(*r->memories));
-    rc = r->memories ? allocate_region(c, r, r->memories) : VK_ERROR_OUT_OF_HOST_MEMORY;
+    rc = r->memories ? (backed ? allocate_region(c, r, r->memories) : VK_SUCCESS) : VK_ERROR_OUT_OF_HOST_MEMORY;
     if (rc != VK_SUCCESS) { free(r->memories); free(r); return rc; }
     *out = r;
     return VK_SUCCESS;
@@ -680,7 +681,8 @@ int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out) {
 
 void citri_region_free(CitriRegion *r) {
     if (!r) return;
-    for (uint32_t i = 0; i < r->count; ++i) vkFreeMemory(r->device, r->memories[i], NULL);
+    for (uint32_t i = 0; i < r->count; ++i)
+        if (r->memories[i]) vkFreeMemory(r->device, r->memories[i], NULL);
     free(r->memories);
     free(r->users);
     free(r);
@@ -757,6 +759,38 @@ int citri_region_select(CitriRegion *r, uint32_t index) {
     VkResult rc = vkQueueWaitIdle(r->users[0]->queue);
     if (rc == VK_SUCCESS) rc = bind_region_users(r, r->memories[index]);
     if (rc == VK_SUCCESS) r->current = index;
+    return rc;
+}
+
+/* Binds ranges of arenas of one device, once its queue is idle. What runs reads
+ * zeros from a range without memory, and writes to it are lost. */
+int citri_bind_ranges(const CitriBinding *b, uint32_t count) {
+    if (!count) return VK_SUCCESS;
+    VkSparseMemoryBind *binds = calloc(count, sizeof(*binds));
+    VkSparseBufferMemoryBindInfo *infos = calloc(count, sizeof(*infos));
+    VkResult rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!binds || !infos) goto done;
+    rc = VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (b[k].region) {
+            memory = b[k].region->memories[b[k].region->current];
+            if (!memory || b[k].offset + b[k].length > b[k].region->bytes) goto done;
+        }
+        if (b[k].c->device != b[0].c->device || !b[k].c->placement_count || !b[k].c->local_buffer ||
+            b[k].start + b[k].length > b[k].c->bytes) goto done;
+        binds[k] = (VkSparseMemoryBind){.resourceOffset = b[k].start, .size = b[k].length,
+            .memory = memory, .memoryOffset = b[k].region ? b[k].offset : 0};
+        // A buffer has one entry, so its ranges come together.
+        if (!k || b[k].c != b[k-1].c) infos[n++] = (VkSparseBufferMemoryBindInfo){.buffer = b[k].c->local_buffer, .pBinds = binds + k};
+        ++infos[n-1].bindCount;
+    }
+    rc = vkQueueWaitIdle(b[0].c->queue);
+    if (rc == VK_SUCCESS) rc = bind_sparse(b[0].c->device, b[0].c->queue, n, infos);
+done:
+    free(binds);
+    free(infos);
     return rc;
 }
 

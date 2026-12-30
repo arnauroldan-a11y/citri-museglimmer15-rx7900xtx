@@ -87,6 +87,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
     end
 
+    # Where the K/V of positions from...to lies: bytes first...last of each cache.
+    def kv_ranges(from, to) = @kv_layout.map { |offset, stride, ratio| [from, to].map { |n| (offset + n/ratio*stride)*4 } }
+
     # The K/V of positions from...tokens. RAM keeps one string per range. A
     # file packs the ranges consecutively.
     def transfer_kv(ctx, tokens, kv, stored_tokens, pos, from = 0)

@@ -323,6 +323,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def transfer_kv(tokens, kv, stored_tokens = nil, from: 0, slot: nil)
       use(slot)
+      @slots&.reserve(tokens) if stored_tokens
       pos = 0
       @active.each { |g, ctx, _| pos = g.transfer_kv(ctx, tokens, kv, stored_tokens, pos, from) }
     end
@@ -346,6 +347,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def rewind(position, snapshot, slot: nil)
       use(slot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
+      @slots&.trim(position)
       if snapshot
         reader = snapshot.first.each
         @active[0...-1].each do |g, _, arena|
@@ -519,6 +521,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def forward(ids, mode, head, pad: ids.size, parents: nil)
+      @slots&.reserve(@position+ids.size)
       graph, _, arena = @active.first
       images = ids if ids.any?(&:negative?)
       ids = plain(ids) if images

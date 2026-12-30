@@ -212,10 +212,12 @@ static CitriRegion *region_of(VALUE value) {
     return r->region;
 }
 
-static VALUE r_create_region(VALUE self, VALUE ctx, VALUE bytes) {
+static VALUE r_create_region(int argc, VALUE *argv, VALUE self) {
+    VALUE ctx, bytes, backed;
+    if (rb_scan_args(argc, argv, "21", &ctx, &bytes, &backed) < 3) backed = Qtrue;
     Region *r;
     VALUE result = TypedData_Make_Struct(region_class, Region, &region_type, r);
-    int status = citri_region_create(gpu(ctx), NUM2ULL(bytes), &r->region);
+    int status = citri_region_create(gpu(ctx), NUM2ULL(bytes), RTEST(backed), &r->region);
     if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
     return result;
 }
@@ -247,6 +249,24 @@ static VALUE r_add_region_memory(VALUE self, VALUE region) {
 
 static VALUE r_select_region(VALUE self, VALUE region, VALUE index) {
     return INT2NUM(citri_region_select(region_of(region), NUM2UINT(index)));
+}
+
+// bind_ranges([[ctx, region or nil, offset, start, length], ...]), a context's together
+static VALUE r_bind_ranges(VALUE self, VALUE list) {
+    Check_Type(list, T_ARRAY);
+    long n = RARRAY_LEN(list);
+    VALUE buffer;
+    CitriBinding *b = ALLOCV_N(CitriBinding, buffer, n);
+    for (long k = 0; k < n; ++k) {
+        VALUE entry = rb_ary_entry(list, k);
+        Check_Type(entry, T_ARRAY);
+        VALUE region = rb_ary_entry(entry, 1);
+        b[k] = (CitriBinding){gpu(rb_ary_entry(entry, 0)), NIL_P(region) ? NULL : region_of(region), NUM2ULL(rb_ary_entry(entry, 2)),
+                              NUM2ULL(rb_ary_entry(entry, 3)), NUM2ULL(rb_ary_entry(entry, 4))};
+    }
+    int status = citri_bind_ranges(b, (uint32_t)n);
+    ALLOCV_END(buffer);
+    return INT2NUM(status);
 }
 
 static VALUE r_acquire_region(VALUE self, VALUE region) {
@@ -495,7 +515,8 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "upload", r_upload, 1);
     region_class = rb_define_class_under(mod, "Region", rb_cObject);
     rb_undef_alloc_func(region_class);
-    rb_define_singleton_method(mod, "create_region", r_create_region, 2);
+    rb_define_singleton_method(mod, "create_region", r_create_region, -1);
+    rb_define_singleton_method(mod, "bind_ranges", r_bind_ranges, 1);
     rb_define_singleton_method(mod, "free_region", r_free_region, 1);
     rb_define_singleton_method(mod, "region_alignment", r_region_alignment, 1);
     rb_define_singleton_method(mod, "vram_available", r_vram_available, 1);

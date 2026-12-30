@@ -103,8 +103,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def resident_sessions = @slots&.count || 1
 
-    # The bytes of each session in GPU memory.
-    def session_bytes = @slots&.bytes
+    # The bytes of each session in GPU memory, with all of its K/V.
+    def session_bytes = @slots&.full_bytes
 
     # Without images (when the image encoder cannot fit).
     def disable_images
@@ -166,7 +166,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # With images encoded on the GPU, the drafter stays in a region of its
       # own when it does not share one, so that the encoder can take its
       # memory (make_room).
-      @slots = SessionSlots.new(build.body + [build.drafter].compact) unless @share_drafter
+      @slots = SessionSlots.new(build.body + [build.drafter].compact, @capacity) unless @share_drafter
       @region = if @share_drafter
                   SharedRegion.new(graphs, build.drafter)
                 elsif build.drafter && @images
@@ -199,17 +199,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # The sessions after the first. The number stays the same if the graphs are
-    # opened again.
+    # opened again. Another session costs its fixed part now, but the card
+    # must hold all of them with their whole K/V: the count is chosen as if
+    # each took a whole one.
     def add_sessions
+      encoder = @images ? @images.gpu_bytes : 0
+      room = -> { Compute.vram_available(@gpu_index) - @slots.count * (@slots.full_bytes - @slots.bytes) }
       if @gpu_sessions
         while @slots.count < @gpu_sessions
-          next if @slots.add
+          next if room.call >= @slots.full_bytes + encoder && @slots.add
           raise ArgumentError, "GPU memory is full: with a context of #{@capacity} tokens, #{@slots.count} of the #{@gpu_sessions} " \
-                               "--gpu-sessions fit, at #{@slots.bytes / 2**20} MiB each"
+                               "--gpu-sessions fit, at #{@slots.full_bytes / 2**20} MiB each"
         end
       else
-        needed = @slots.bytes + MARGIN + (@images ? @images.gpu_bytes : 0)
-        nil while Compute.vram_available(@gpu_index) >= needed && @slots.add
+        needed = @slots.full_bytes + MARGIN + encoder
+        nil while room.call >= needed && @slots.add
         @gpu_sessions = @slots.count
       end
     end
