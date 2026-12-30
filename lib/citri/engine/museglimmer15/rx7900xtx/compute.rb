@@ -78,9 +78,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       raise "Vulkan returned #{status}" unless status.zero?
     end
 
-    def self.open(bytes, shader, parent: nil, gpu_index: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0, lifetime: nil)
+    # Whether a monitor is connected to the GPU at a PCI address, as Linux lists
+    # its outputs; nil when it does not. An output that may have one counts.
+    def self.monitor?(address, devices = '/sys/bus/pci/devices')
+      outputs = Dir[File.join(devices, address, 'drm/card*/card*-*/status')].grep_v(/-Writeback-/) if address
+      outputs.any? { |status| File.read(status).strip != 'disconnected' } if outputs&.any?
+    end
+
+    def self.open(bytes, shader, parent: nil, gpu_index: nil, graphics_queue: false, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0, lifetime: nil)
       raise RangeError unless bytes.between?(1, 2**32 - 1)
-      handle = create(bytes, File.binread(shader), parent, profile_decode ? 1 : 0, host_table_bytes, shared_buffers, workspace_bytes, gpu_index)
+      handle = create(bytes, File.binread(shader), parent, profile_decode ? 1 : 0, host_table_bytes, shared_buffers, workspace_bytes, gpu_index, graphics_queue)
       lifetime&.defer { free(handle) }
       begin
         yield handle, mapped(handle)

@@ -47,8 +47,8 @@ static Context *context(VALUE value) {
 static Compute *gpu(VALUE value) { return context(value)->gpu; }
 
 static VALUE create(int argc, VALUE *argv, VALUE self) {
-    VALUE bytes, shader, parent, profile, table, shared, workspace, gpu_index;
-    rb_scan_args(argc, argv, "71", &bytes, &shader, &parent, &profile, &table, &shared, &workspace, &gpu_index);
+    VALUE bytes, shader, parent, profile, table, shared, workspace, gpu_index, graphics_queue;
+    rb_scan_args(argc, argv, "72", &bytes, &shader, &parent, &profile, &table, &shared, &workspace, &gpu_index, &graphics_queue);
     int index = NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index);
     if (!NIL_P(gpu_index) && index < 0) rb_raise(rb_eArgError, "GPU index must be nonnegative");
     Context *ancestor = NIL_P(parent) ? NULL : context(parent);
@@ -59,7 +59,7 @@ static VALUE create(int argc, VALUE *argv, VALUE self) {
     ctx->references = 1;
     char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
     int status = citri_create(&ctx->gpu, NUM2UINT(bytes), (const void *)RSTRING_PTR(shader),
-                           RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, index, device_error, NUM2INT(profile),
+                           RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, index, RTEST(graphics_queue), device_error, NUM2INT(profile),
                            NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace));
     if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
     if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
@@ -253,9 +253,11 @@ static VALUE r_acquire_region(VALUE self, VALUE region) {
     return INT2NUM(citri_region_acquire(region_of(region)));
 }
 
-static VALUE r_pci_address(VALUE self, VALUE ctx) {
-    char address[16];
-    return citri_pci_address(gpu(ctx), address) ? Qnil : rb_str_new_cstr(address);
+static VALUE r_pci_address(VALUE self, VALUE index) {
+    char address[16], error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    int status = citri_pci_address(NIL_P(index) ? -1 : NUM2INT(index), address, error);
+    if (*error) rb_raise(rb_eArgError, "%s", error);
+    return status ? Qnil : rb_str_new_cstr(address);
 }
 
 static VALUE r_region_alignment(VALUE self, VALUE ctx) {
