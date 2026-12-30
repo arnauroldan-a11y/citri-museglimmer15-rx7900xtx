@@ -201,6 +201,8 @@ run = lambda do |shader, wave32, constants, params, groups_x, groups_y, inputs, 
     arena[layout[:scratch] * 4, rows / 64 * 4] = "\0" * (rows / 64 * 4) if check_dense
     status = if wave32
                vk.add_wave32_variant(ctx, code, code.bytesize, constants.size, constants.pack('L*'))
+             elsif File.basename(shader).start_with?('muse_dense_')
+               vk.add_wave64_variant(ctx, code, code.bytesize, constants.size, constants.pack('L*'))
              else
                vk.add_variant(ctx, code, code.bytesize, constants.size, constants.pack('L*'))
              end

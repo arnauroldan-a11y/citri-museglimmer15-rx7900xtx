@@ -264,7 +264,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super
     end
     WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
-    def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
+    def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : shader.start_with?('muse_dense_') ? :add_wave64_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
     def prompt_attention_kernel = 'muse_prompt_attention'

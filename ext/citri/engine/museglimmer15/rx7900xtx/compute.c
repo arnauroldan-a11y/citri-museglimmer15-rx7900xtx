@@ -382,6 +382,14 @@ static VALUE r_add_wave32_variant(VALUE self, VALUE ctx, VALUE shader, VALUE len
         NUM2UINT(count) ? citri_buffer_input(values, sizeof(uint32_t) * NUM2UINT(count)) : NULL));
 }
 
+static VALUE r_add_wave64_variant(VALUE self, VALUE ctx, VALUE shader, VALUE length, VALUE count, VALUE values) {
+    return INT2NUM(citri_add_wave64_variant(gpu(ctx),
+        citri_buffer_input(shader, NUM2SIZET(length)),
+        NUM2SIZET(length),
+        NUM2UINT(count),
+        NUM2UINT(count) ? citri_buffer_input(values, sizeof(uint32_t) * NUM2UINT(count)) : NULL));
+}
+
 static VALUE r_dispatch(VALUE self, VALUE ctx, VALUE params, VALUE groups) {
     citri_dispatch(gpu(ctx), citri_buffer_input(params, 16), NUM2UINT(groups));
     return Qnil;
@@ -515,6 +523,7 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "add_matrix_kernel", r_add_matrix_kernel, 4);
     rb_define_singleton_method(mod, "add_variant", r_add_variant, 5);
     rb_define_singleton_method(mod, "add_wave32_variant", r_add_wave32_variant, 5);
+    rb_define_singleton_method(mod, "add_wave64_variant", r_add_wave64_variant, 5);
     rb_define_singleton_method(mod, "dispatch", r_dispatch, 3);
     rb_define_singleton_method(mod, "record", r_record, 4);
     rb_define_singleton_method(mod, "record_grid", r_record_grid, 6);
