@@ -152,4 +152,17 @@ class MuseVerifierTest < Minitest::Test
     assert_equal ['muse_matrix_f16_swiglu', formats], kernels.key(ops.last.first).first(2)
     assert_equal [4096/64, 1], ops.last[2, 2]
   end
+
+  def test_attention_kernels_at_verify_widths
+    graph = M::MuseVerifierGraph.allocate
+    short = ['muse_prompt_attention_full_short', 8]
+    full = ['muse_prompt_attention_full', 16]
+    sliding = ['muse_prompt_attention', 8]
+    sliding4 = ['muse_prompt_attention4', 4]
+    [[8, short, sliding], [16, short, sliding4], [64, full, sliding4]].each do |width, global, local|
+      graph.instance_variable_set(:@batch, width)
+      assert_equal global, graph.send(:prompt_attention_kernel, 0)
+      assert_equal local, graph.send(:prompt_attention_kernel, 2048)
+    end
+  end
 end
