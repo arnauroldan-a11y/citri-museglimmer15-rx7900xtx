@@ -265,8 +265,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # workgroups stage each K/V chunk. Prompt batches and short ones have
     # their own.
     def prompt_attention_kernel(ring)
-      if @batch <= 16 then [ring.zero? ? 'muse_prompt_attention_full_short' : 'muse_prompt_attention', 8]
-      else ring.zero? ? ['muse_prompt_attention_full', 16] : ['muse_prompt_attention4', 4]
+      if ring.zero?
+        @batch <= 16 ? ['muse_prompt_attention_full_short', 8] : ['muse_prompt_attention_full', 16]
+      else
+        @batch < 16 ? ['muse_prompt_attention', 8] : ['muse_prompt_attention4', 4]
       end
     end
     def noncausal? = false
