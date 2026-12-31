@@ -70,7 +70,9 @@ begin
 rescue LoadError => e
   abort "#{e.message} (gem install citri, or set RUBYLIB to the lib directory of a checkout of the citri core)"
 end
-abort 'citri 0.2.1 or later is required' unless Citri::PromptCache.method_defined?(:known_tokens)
+# Earlier ones take checkpoints during prefill, which slow it.
+require 'citri/version'
+abort 'citri 0.2.6 or later is required' if Gem::Version.new(Citri::VERSION) < Gem::Version.new('0.2.6')
 Muse = Citri::Engine::MuseGlimmer15::RX7900XTX
 options[:model] ||= Muse::Models.resolve(Muse::Models::DEFAULT, false, false, nil).first
 draft = options.fetch(:draft, File.join(File.dirname(options[:model]), "dflash-#{File.basename(options[:model])}")) if mode == 'dflash'
@@ -143,9 +145,6 @@ else
   Muse::MuseDFlash.singleton_class.prepend(Module.new do
     define_method(:decode) { |*args, **options, &emit| rounds = super(*args, **options, &emit) }
   end)
-  # One checkpoint, at the prompt's end, to decode from again: others would
-  # only slow prefill.
-  Muse::MusePromptCache.prepend(Module.new { private def checkpoint_plan = {@checkpoint_boundary => true} })
   request = {prompt: prompt, max_tokens: limit, temperature: temperature, top_p: options[:top_p], top_k: options[:top_k],
              min_p: 0, presence_penalty: 0, repetition_penalty: 1}.compact
   terminal = $stderr.dup
