@@ -193,10 +193,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         created << Compute.create_region(@contexts.compact.first, @chunks[first+created.size].flatten(1).sum(&:last)) while first+created.size < wanted
       rescue RuntimeError => e
         created.each { |region| Compute.free_region(region) }
-        raise ArgumentError, "GPU memory is full: no memory for the K/V past #{first*CHUNK} tokens (#{e.message})"
+        raise ArgumentError, "GPU memory is full: no memory for the K/V past #{(first+created.size)*CHUNK} tokens (#{e.message})"
+      end
+      begin
+        bind(first...wanted, @current, held + created)
+      rescue => e
+        begin
+          bind(first...wanted, @current) # back to no memory what may have entered
+          created.each { |region| Compute.free_region(region) }
+        rescue
+          # They may still be bound: their memory is not freed.
+        end
+        raise e
       end
       held.concat(created)
-      bind(first...wanted, @current)
     end
 
     # Gives up what the slot in use holds past those positions and the chunk
@@ -206,20 +216,26 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       kept = (positions+CHUNK-1)/CHUNK
       return if held.size <= kept
       freed = held.slice!(kept..)
-      bind(kept...kept+freed.size, @current)
+      begin
+        bind(kept...kept+freed.size, @current)
+      rescue
+        held.concat(freed)
+        raise
+      end
       freed.each { |region| Compute.free_region(region) }
     end
 
     private
 
-    # Binds chunks (of @chunks) to what the slot holds, if anything.
-    def bind(chunks, slot)
+    # Binds chunks (of @chunks) to what regions holds for them, if anything,
+    # in ascending order per context.
+    def bind(chunks, slot, regions = @held[slot])
       bindings = @contexts.each_with_index.flat_map do |ctx, i|
         next [] unless ctx
         chunks.flat_map do |n|
           at = @chunks[n].first(i).flatten(1).sum(&:last)
-          @chunks[n][i].map { |start, length| [ctx, @held[slot][n], at, start, length].tap { at += length } }
-        end
+          @chunks[n][i].map { |start, length| [ctx, regions[n], at, start, length].tap { at += length } }
+        end.sort_by { |b| b[3] }
       end
       Compute.check(Compute.bind_ranges(bindings))
     end

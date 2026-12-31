@@ -117,4 +117,127 @@ class SessionSlotsTest < Minitest::Test
   ensure
     originals&.each { |name, method| compute.define_singleton_method(name, method) }
   end
+
+  # A bind that fails leaves the slot as it was, unbinds what may have entered
+  # and frees what it created; the next reserve tries again.
+  def test_a_failed_bind_leaves_the_slot_and_can_be_retried
+    made = 0
+    freed = []
+    calls = []
+    bound = {}
+    fail_bind = true
+    compute = M::Compute
+    stubs = { create_region: ->(_ctx, bytes, _backed = true) { "region #{made += 1} of #{bytes}" },
+              add_region_memory: ->(*) { 0 },
+              free_region: ->(r) { freed << [r, bound.values.include?(r)] },
+              place_in_region: ->(*) { 0 }, select_region: ->(*) { 0 },
+              bind_ranges: lambda do |list|
+                calls << list
+                ranges = list.select { |ctx, *| ctx == 'ctx 0' }
+                if fail_bind
+                  # The first range may have entered before the failure.
+                  _, region, _, start, length = ranges.first
+                  bound[[start, length]] = region
+                  fail_bind = false
+                  raise RuntimeError, 'Vulkan returned -1'
+                end
+                ranges.each do |_, region, _, start, length|
+                  region ? bound[[start, length]] = region : bound.delete([start, length])
+                end
+                0
+              end }
+    originals = stubs.keys.to_h { |name| [name, compute.method(name)] }
+    stubs.each { |name, body| compute.define_singleton_method(name, &body) }
+    lifetime = Object.new
+    def lifetime.defer = nil
+    @graphs.each_with_index { |g, i| @slots.place(g, "ctx #{i}", lifetime) }
+    held = @slots.instance_variable_get(:@held)
+    assert_raises(RuntimeError) { @slots.reserve(40_000) }
+    assert_empty held[0]
+    assert_equal 2, calls.size
+    assert(calls[1].all? { |b| b[1].nil? })
+    assert_equal calls[0].size, calls[1].size
+    assert_equal 2, freed.size
+    assert(freed.none? { |_, still_bound| still_bound })
+    fail_bind = false
+    @slots.reserve(40_000)
+    assert_equal 2, held[0].size
+    assert_equal 3, calls.size
+    assert_equal held[0].sort, bound.values.uniq.sort
+  ensure
+    originals&.each { |name, method| compute.define_singleton_method(name, method) }
+  end
+
+  # If the ranges cannot be unbound, their memory may still be bound: it is not
+  # freed.
+  def test_a_failed_unbind_does_not_free_memory_that_may_still_be_bound
+    made = 0
+    freed = []
+    compute = M::Compute
+    stubs = { create_region: ->(_ctx, bytes, _backed = true) { "region #{made += 1} of #{bytes}" },
+              add_region_memory: ->(*) { 0 }, free_region: ->(r) { freed << r },
+              place_in_region: ->(*) { 0 }, select_region: ->(*) { 0 },
+              bind_ranges: ->(*) { raise RuntimeError, 'Vulkan returned -1' } }
+    originals = stubs.keys.to_h { |name| [name, compute.method(name)] }
+    stubs.each { |name, body| compute.define_singleton_method(name, &body) }
+    lifetime = Object.new
+    def lifetime.defer = nil
+    @graphs.each_with_index { |g, i| @slots.place(g, "ctx #{i}", lifetime) }
+    held = @slots.instance_variable_get(:@held)
+    assert_raises(RuntimeError) { @slots.reserve(40_000) }
+    assert_empty held[0]
+    assert_empty freed
+  ensure
+    originals&.each { |name, method| compute.define_singleton_method(name, method) }
+  end
+
+  # The full memory error names the chunk whose memory was refused.
+  def test_the_full_memory_error_names_the_chunk_that_failed
+    made = 0
+    fail_at = nil
+    compute = M::Compute
+    stubs = { create_region: lambda do |_ctx, bytes, _backed = true|
+                made += 1
+                raise RuntimeError, 'Vulkan returned -2' if made == fail_at
+                "region #{made} of #{bytes}"
+              end,
+              add_region_memory: ->(*) { 0 }, free_region: ->(*) { 0 },
+              place_in_region: ->(*) { 0 }, select_region: ->(*) { 0 }, bind_ranges: ->(*) { 0 } }
+    originals = stubs.keys.to_h { |name| [name, compute.method(name)] }
+    stubs.each { |name, body| compute.define_singleton_method(name, &body) }
+    lifetime = Object.new
+    def lifetime.defer = nil
+    @graphs.each_with_index { |g, i| @slots.place(g, "ctx #{i}", lifetime) }
+    @slots.reserve(20_000)
+    fail_at = made + 2
+    error = assert_raises(ArgumentError) { @slots.reserve(50_000) }
+    assert_match(/no memory for the K\/V past 32768 tokens/, error.message)
+    assert_equal 1, @slots.instance_variable_get(:@held)[0].size
+  ensure
+    originals&.each { |name, method| compute.define_singleton_method(name, method) }
+  end
+
+  # A trim that cannot unbind keeps the chunks it was going to give up.
+  def test_a_failed_trim_bind_keeps_the_chunks
+    made = 0
+    freed = []
+    compute = M::Compute
+    stubs = { create_region: ->(_ctx, bytes, _backed = true) { "region #{made += 1} of #{bytes}" },
+              add_region_memory: ->(*) { 0 }, free_region: ->(r) { freed << r },
+              place_in_region: ->(*) { 0 }, select_region: ->(*) { 0 },
+              bind_ranges: ->(*) { 0 } }
+    originals = stubs.keys.to_h { |name| [name, compute.method(name)] }
+    stubs.each { |name, body| compute.define_singleton_method(name, &body) }
+    lifetime = Object.new
+    def lifetime.defer = nil
+    @graphs.each_with_index { |g, i| @slots.place(g, "ctx #{i}", lifetime) }
+    @slots.reserve(40_000)
+    compute.define_singleton_method(:bind_ranges) { |*| raise RuntimeError, 'Vulkan returned -1' }
+    held = @slots.instance_variable_get(:@held)
+    assert_raises(RuntimeError) { @slots.trim(0) }
+    assert_equal 2, held[0].size
+    assert_empty freed
+  ensure
+    originals&.each { |name, method| compute.define_singleton_method(name, method) }
+  end
 end
