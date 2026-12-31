@@ -68,7 +68,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def gpu_open? = !!@gpu_handle
 
     # The seconds since the encoder was last used.
-    def idle = Process.clock_gettime(Process::CLOCK_MONOTONIC) - @used
+    def idle = @used ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - @used : Float::INFINITY
 
     # Closes the encoder on the GPU (true if it was open).
     def close_gpu
