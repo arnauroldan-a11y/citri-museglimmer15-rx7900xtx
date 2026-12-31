@@ -24,12 +24,12 @@ Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned ll
 
 ## Strata's frozen prompts
 
-The README's figures, measured at `d18c387`: each fresh process read one of Strata's frozen 65,024-token trial-zero prompts (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) once, as one user turn at reasoning strength 8, the lowest Muse Glimmer has, in the default 262,144-token window. It then generated 256 tokens from there at temperature 1 (with the GGUF's top-p 0.95 and top-k 64) for each of several seeds: 20 with DFlash2 and 3 without. Prefill is the prompt evaluation; decode excludes the first token, and is the mean of the runs' rates with their standard deviation. Every run found the prompt's three secret codes.
+The README's figures, measured at `b657d66`: each fresh process read one of Strata's frozen 65,024-token trial-zero prompts (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) once, as one user turn at reasoning strength 8, the lowest Muse Glimmer has, in the default 262,144-token window. It then generated 256 tokens from there at temperature 1 (with the GGUF's top-p 0.95 and top-k 64) for each of several seeds: 20 with DFlash2 and 3 without. Prefill is the prompt evaluation; decode excludes the first token, and is the mean of the runs' rates with their standard deviation. Every run found the prompt's three secret codes.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) | Tokens per round |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| English | 1,510 | 51.22 ± 0.05 | 1,493 | 147.0 ± 8.0 | 3.82 |
-| Python | 1,479 | 51.18 ± 0.06 | 1,488 | 172.1 ± 14.5 | 4.48 |
+| English | 1,553 | 51.09 ± 0.09 | 1,565 | 146.7 ± 8.1 | 3.82 |
+| Python | 1,555 | 51.17 ± 0.01 | 1,564 | 171.9 ± 14.6 | 4.48 |
 
 DFlash2's rate depends on how predictable the text is: when the Python mean was 148.6, single runs ranged from about 125 to 176 tokens/s. The mean of 20 has a standard error of about 2%. To judge a smaller change, compare the drafting rules on the same rounds.
 
@@ -50,16 +50,16 @@ done
 
 ### Smaller quantizations
 
-The same Python prompt with two smaller quantizations and Meta's INT4 drafter, at `d8024e4`. These are the means of six replies, against 20 above, so differences of a few percent in decode mean nothing.
+The same Python prompt with two smaller quantizations and Meta's INT4 drafter, UD-IQ2_XXS at `b657d66` and Ora at `d8024e4`, before #44. These are the means of six replies, against 20 above, so differences of a few percent in decode mean nothing.
 
 | Model | Mesa | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | --- | ---: | ---: |
-| unsloth's UD-IQ2_XXS | 25.2.8 | 1,182 | 181 |
-| unsloth's UD-IQ2_XXS | 26.2.4 | 1,083 | 169 |
+| unsloth's UD-IQ2_XXS | 25.2.8 | 1,179 | 181 |
+| unsloth's UD-IQ2_XXS | 26.2.4 | 1,115 | 169 |
 | Ora 3.1bpw | 25.2.8 | 1,188 | 173 |
 | Ora 3.1bpw | 26.2.4 | 1,047 | 167 |
 
-With Mesa 26.2.4, they decode about as fast as INT4 (172.1) and prefill 27 to 30% slower (1,488). Before #41, they decoded at 118 to 128 tokens/s, and Ora prefilled at 790 (Mesa 25.2.8) and 741 (26.2.4).
+With Mesa 26.2.4, they decode about as fast as INT4 (171.9), and UD-IQ2_XXS prefills 29% slower (1,115 against 1,564). Before #41, they decoded at 118 to 128 tokens/s, and Ora prefilled at 790 (Mesa 25.2.8) and 741 (26.2.4).
 
 ## The server
 
@@ -276,7 +276,7 @@ Since then prompt batches also divide the waves of full attention: four score tw
 - ACO copies a query operand at its first use and keeps the copy, so operands used again much later are held twice. Using each for both key tiles in a row freed about 100 registers.
 - All waves pass the same barriers. Two separate loops, one per role, were 2.5% faster (7.75 ms), but Vulkan does not define barriers that threads reach at different places in the code.
 
-Eight-row verifications gain nothing from this (21.91 ms either way) and keep their kernel.
+Eight-row verifications gain nothing from this (21.91 ms either way) and keep their kernel. #44 has since replaced the divided waves ("Kernels since #44").
 
 **Loads of the small steps together.** The norms between the matrices, the quantizer after the fused SwiGLU and the prompt batches' norm statistics loaded their values, waited (for a reduction, or once per 64 values) and only then loaded the weights. Now values and weights load at once. An 8-row check takes 19.68 ms from 20.03; at 59,256 positions (Python, greedy) plain decoding reaches 51.2 tok/s from 50.2 and DFlash2 167.1 from 165.1, with the same output. With Mesa 26 the check takes 20.49 ms from 20.59. Without all small steps the check at 59,000 positions would take 20.4 ms where it took 21.9 before this change; the norms were 0.9 ms of that.
 
@@ -284,7 +284,7 @@ Tried without gain:
 
 - Overlapping each norm with the matrix before it: not built. Dropping the wait before every norm, which gives wrong output and bounds the gain, takes the 8-row check at 20,000 positions from 20.55 to 20.15 ms. A correct version has to wait for flags between dispatches, which cost more than that where it was tried ("Waits in verification").
 - The rotation of queries and keys with all its loads at once: no faster, and the output changes in the last bits.
-- Full attention of prompt batches with sixteen waves per workgroup, so that a chunk is unpacked once for all sixteen query heads of a K/V head: 7.57 ms from 7.95 for the layer alone, but a whole batch takes 362.7 ms from 360.8 at 30,000 positions and 392.5 from 394.3 at 52,000.
+- Full attention of prompt batches with sixteen waves per workgroup, so that a chunk is unpacked once for all sixteen query heads of a K/V head: 7.57 ms from 7.95 for the layer alone, but a whole batch takes 362.7 ms from 360.8 at 30,000 positions and 392.5 from 394.3 at 52,000. With 64 keys at a time it does gain with Mesa 26.2.4 ("Kernels since #44").
 - Full attention: two staging buffers, so that a step needs one barrier; 36 or 72 splits instead of 48; operands loaded one to four tiles ahead.
 - Sliding-window attention: loading the next slots ahead (22.42 ms from 22.19 for the whole verification).
 - Reading the next projection's weights beside full attention: 22.24 ms from 22.14 at best.
@@ -428,11 +428,51 @@ llama.cpp's Vulkan backend (upstream `a5377922f`, `llama-bench -dev Vulkan1 -fa 
 - `9edf4eb` prompt batches merge attention splits per head (6.6 → 1.9 ms per batch).
 - `3d2250d` the projection loop unrolls by group (VALU per group 668 → 455).
 
-Tried without gain: one dispatch for Q/K/V/gate (the barrier-free dispatches already overlap), 64-row tiles (with Mesa 25.2; see "Mesa versions"), token-adjacent workgroup order, a two-way K split (+6% on `ffn_down` alone), 512-column raw staging with coalesced fetch (building the int8 A operand element by element costs four `v_perm` per matrix instruction), a shared-memory double buffer with one barrier per stage, `ACO_DEBUG=nosched`, stripping `MakePointerVisible` from `coopMatLoad` (about 1%), exp2 in the softmax (1–2%, not bit-identical), skipping settled rescales, 16 waves per attention workgroup (all sixteen query heads of a K/V head share each staged chunk: 3.763 → 4.086 ms per full layer at 20K, 10.07 → 11.13 ms at 60K, a sliding layer 0.415 → 0.532 ms; at 240 VGPRs a WGP then holds one workgroup, 16 waves instead of 24), balanced dequantization tasks (VALU 1,003 → 854 per chunk, no time change) and prefetching the next chunk's cache words (256 VGPRs, five waves).
+Tried without gain: one dispatch for Q/K/V/gate (the barrier-free dispatches already overlap), 64-row tiles (with Mesa 25.2; see "Mesa versions"), token-adjacent workgroup order, a two-way K split (+6% on `ffn_down` alone), 512-column raw staging with coalesced fetch (building the int8 A operand element by element costs four `v_perm` per matrix instruction), a shared-memory double buffer with one barrier per stage, `ACO_DEBUG=nosched`, stripping `MakePointerVisible` from `coopMatLoad` (about 1%), exp2 in the softmax (1–2%, not bit-identical), skipping settled rescales, 16 waves per attention workgroup (all sixteen query heads of a K/V head share each staged chunk: 3.763 → 4.086 ms per full layer at 20K, 10.07 → 11.13 ms at 60K, a sliding layer 0.415 → 0.532 ms; at 240 VGPRs a WGP then holds one workgroup, 16 waves instead of 24; but see "Kernels since #44"), balanced dequantization tasks (VALU 1,003 → 854 per chunk, no time change) and prefetching the next chunk's cache words (256 VGPRs, five waves).
+
+### Kernels since #44
+
+The sections above describe earlier kernels. Since #44, prompt batches of every width use these. The attention kernels serve every weight format, `muse_matrix_int8` the recoded one:
+
+- `muse_matrix_int8` takes two waves for 64 rows by 64 tokens instead of four. The fused gate and up keep four.
+- Full attention takes sixteen waves, one for each query head of a K/V head, and stages 64 keys and values at a time, one load per thread. This replaces the eight waves divided into scoring and summing.
+- Sliding-window attention takes four waves instead of eight.
+- The rest of a prompt runs in the narrowest batch that covers it, in steps of 64 tokens for recoded models instead of 128. From 49 tokens it no longer runs as verification rows.
+
+Alone, for 512 tokens (`diagnostics/bench-muse-matrix`, `LAYERS=16`, the mean of two runs; `diagnostics/bench-muse-attention`, one run):
+
+| Kernel | 25.2.8, 0.5.6 | 25.2.8, #44 | 26.2.4, 0.5.6 | 26.2.4, #44 |
+| --- | ---: | ---: | ---: | ---: |
+| `ffn_down` | 1.58 ms | 1.56 ms | 1.54 ms | 1.47 ms |
+| `attn_output` | 0.376 ms | 0.364 ms | 0.360 ms | 0.348 ms |
+| Full attention, 20,000 positions | 2.74 ms | 2.98 ms | 2.73 ms | 2.34 ms |
+| Full attention, 59,000 positions | 7.30 ms | 8.00 ms | 7.28 ms | 6.24 ms |
+| Sliding-window attention | 0.373 ms | 0.383 ms | 0.371 ms | 0.326 ms |
+
+With Mesa 25.2.8 the attention kernels are slower, which cancels what the projections gain. Strata's prompts (`bin/citri-bench ordinary`, tokens/s; one run each, in the same session):
+
+| Mesa | Prompt | 0.5.6 | #44 |
+| --- | --- | ---: | ---: |
+| 25.2.8 | Python | 1,480 | 1,485 |
+| 25.2.8 | English | 1,481 | 1,484 |
+| 26.2.4 | Python | 1,494 | 1,555 |
+| 26.2.4 | English | 1,492 | 1,553 |
+
+What the last tokens of a prompt take after 1,536 others:
+
+| Tokens | 25.2.8, 0.5.6 | 25.2.8, #44 | 26.2.4, 0.5.6 | 26.2.4, #44 |
+| ---: | ---: | ---: | ---: | ---: |
+| 49 | 79 ms | 58 ms | 77 ms | 60 ms |
+| 64 | 89 ms | 58 ms | 96 ms | 60 ms |
+| 128 | 89 ms | 89 ms | 97 ms | 92 ms |
+| 192 | 163 ms | 127 ms | 166 ms | 126 ms |
+| 512 | 315 ms | 312 ms | 316 ms | 302 ms |
+
+The output is identical to 0.5.6's for the same batches. Kernels of other sizes for the narrower batches took 9 ms less for up to 64 tokens and 5 ms less for up to 128, too little for five more shaders. Models that are not recoded keep steps of 128 tokens; with UD-IQ2_XXS, 49 to 56 remaining tokens take up to 13 ms longer than before, and 63 take 6 ms less.
 
 ### Mesa versions
 
-From Mesa 25.3, RADV runs compute shaders that use shared memory in CU mode instead of WGP mode ([`dd2f34c7772`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/dd2f34c7772), "radv: use CU mode when LDS is used"). The engine runs the same kernels with every version: int8 matrix tiles of 64 tokens in four waves (#20), whose 9.2 KiB of shared memory let several workgroups share a CU, and sliding-window attention with its queries in registers. Prefill of Strata's prompts against 0.4.2, which picked its kernels by the driver's version (`bin/citri-bench ordinary --context-size 65536`, tokens/s; one to three runs each):
+From Mesa 25.3, RADV runs compute shaders that use shared memory in CU mode instead of WGP mode ([`dd2f34c7772`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/dd2f34c7772), "radv: use CU mode when LDS is used"). The engine runs the same kernels with every version: int8 matrix tiles of 64 tokens, whose 9.2 KiB of shared memory let several workgroups share a CU, and sliding-window attention with its queries in registers. This was first measured with #20, whose tiles took four waves. Prefill of Strata's prompts against 0.4.2, which picked its kernels by the driver's version (`bin/citri-bench ordinary --context-size 65536`, tokens/s; one to three runs each):
 
 | Mesa | Prompt | 0.4.2 | One set of kernels |
 | --- | --- | ---: | ---: |

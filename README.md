@@ -6,8 +6,8 @@ The table below shows the throughput in tokens/s on an RX 7900 XTX with [Strata'
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 1,510 | 51.2 | 1,493 | 147.0 ± 8.0 |
-| Python | 1,479 | 51.2 | 1,488 | 172.1 ± 14.5 |
+| English | 1,553 | 51.1 | 1,565 | 146.7 ± 8.1 |
+| Python | 1,555 | 51.2 | 1,564 | 171.9 ± 14.6 |
 
 [Benchmarks](benchmark-muse-glimmer.md#stratas-frozen-prompts) · [DFlash2](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) · [Prefill](benchmark-muse-glimmer.md#muse-glimmer-15-prefill-on-the-rx-7900-xtx) · [Server](benchmark-muse-glimmer.md#the-server)
 
