@@ -23,10 +23,10 @@
 // of lane l: row 2i+l/16, column l%16) is checked at startup; a mismatch
 // writes NaN.
 //
-// A workgroup of four waves and 64 tokens stages 9.2 KiB, so that several
-// fit in a CU where RADV runs these shaders in CU mode (from Mesa 25.3). 128
-// rows by 128 tokens in eight waves is 7% slower there, and at most 1% faster
-// in WGP mode, before 25.3.
+// A workgroup of 64 tokens (four waves for SWIGLU, else two) stages 9.2 KiB,
+// so that several fit in a CU where RADV runs these shaders in CU mode (from
+// Mesa 25.3). 128 rows by 128 tokens in eight waves is 7% slower there, and at
+// most 1% faster in WGP mode, before 25.3.
 //
 // SWIGLU builds the FFN's gate and up products in one: a workgroup's rows
 // alternate sixteen gate rows (weights a) and the same sixteen up rows
@@ -42,11 +42,15 @@ layout(binding=0,std430) restrict readonly buffer Quads { uvec4 weight_quads[]; 
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 #ifdef SWIGLU
 #define ROWS 128
+#define THREADS 128
 #else
 #define ROWS 64
+#define THREADS 64
 #endif
 #define TOKENS 64
-#define THREADS 128
+// Two waves keep more accumulators per lane. They copy the activations
+// straight to shared memory, and fetch scales and sums once per group.
+#define PREFETCH_X (THREADS == 128)
 // Row groups of 32 (a wave's rows), waves per row group, and each wave's
 // tiles of 16 tokens.
 #define RG (ROWS/32)
@@ -87,7 +91,11 @@ uint weight_row(uint row0,uint r,out uint base) {
 // words each (word m: the low nibbles are columns 8m..8m+3, the high nibbles
 // 8m+4..8m+7). Each 256 columns have an FP16 scale and offset per row. A Q8
 // block is ten words: the token's scale, eight code words and the codes' sum.
+#if !PREFETCH_X
+struct Staged { uvec4 own[2][4]; uint own_factor[2]; int total; };
+#else
 struct Staged { uvec4 own[2][4]; uint own_factor[2]; uvec4 x[AB][2]; int total; };
+#endif
 uint own_at[2], own_factor_at[2];
 
 // Each thread stages AB activation blocks per stage; their addresses advance
@@ -96,22 +104,25 @@ uint own_at[2], own_factor_at[2];
 // load.
 uint x_at[AB], total_at;
 
-void fetch(uint s,out Staged d) {
+void fetch(uint s,out Staged d,bool need_group_meta) {
     // Lane l reads its own rows (16r+l%16 of the wave's 32), four blocks a stage.
     [[unroll]] for(uint r=0;r<2;r++) {
         [[unroll]] for(uint b=0;b<4;b++) d.own[r][b]=weight_quads[own_at[r]/4+(4*s+b)*16];
-        d.own_factor[r]=private_words[own_factor_at[r]+16*(s/2)];
+        if(need_group_meta) d.own_factor[r]=private_words[own_factor_at[r]+16*(s/2)];
     }
+#if PREFETCH_X
     [[unroll]] for(uint r=0;r<AB;r++) {
         uint at=x_at[r]+40*s;
         d.x[r][0]=uvec4(w[at],w[at+1],w[at+2],w[at+3]);
         d.x[r][1]=uvec4(w[at+4],w[at+5],w[at+6],w[at+7]);
     }
+#endif
     // A group's eight code sums, fetched with its first stage.
-    uint at=total_at+40*s;
     d.total=0;
-    if(gl_LocalInvocationIndex<TOKENS)
-    [[unroll]] for(uint b=0;b<8;b++) d.total+=int(w[at+10*b]);
+    if(need_group_meta && gl_LocalInvocationIndex<TOKENS) {
+        uint at=total_at+40*s;
+        [[unroll]] for(uint b=0;b<8;b++) d.total+=int(w[at+10*b]);
+    }
 }
 
 // Block index i=t+THREADS*r of thread t is row (or token) i/4, part i%4.
@@ -122,8 +133,14 @@ void store(uint s,Staged d) {
     [[unroll]] for(uint r=0;r<AB;r++) {
         uint token=(tid>>2)+(THREADS/4)*r;
         uint at=token*STRIDE+2*part;
+#if !PREFETCH_X
+        uint xa=x_at[r]+40*s;
+        activations[at]=uvec4(w[xa],w[xa+1],w[xa+2],w[xa+3]);
+        activations[at+1]=uvec4(w[xa+4],w[xa+5],w[xa+6],w[xa+7]);
+#else
         activations[at]=d.x[r][0];
         activations[at+1]=d.x[r][1];
+#endif
     }
 }
 
@@ -170,7 +187,7 @@ void main() {
     }
     // Stages alternate between two register buffers.
     Staged even, odd;
-    fetch(0,even);
+    fetch(0,even,true);
     for(uint g=0;g<stages/2;g++) {
         uint own_f[2]=even.own_factor;
         MAT(int32_t,gl_MatrixUseAccumulator) sums[2][ACC_C];
@@ -182,7 +199,8 @@ void main() {
             // branch the compiler waits for the loads at the join.
             if(h==0) store(s,even); else store(s,odd);
             barrier();
-            if(h==0) fetch(min(s+1,stages-1),odd); else fetch(min(s+1,stages-1),even);
+            if(h==0) fetch(min(s+1,stages-1),odd,PREFETCH_X);
+            else fetch(min(s+1,stages-1),even,true);
             [[unroll]] for(uint ks=0;ks<STAGE/16;ks++) {
                 MAT(int8_t,gl_MatrixUseB) xb[ACC_C];
                 [[unroll]] for(uint c=0;c<ACC_C;c++) load_tokens(xb[c],wave_token+16*c,ks);

@@ -104,8 +104,9 @@ build/muse_matrix_f16.spv: shaders/muse_matrix_f16.comp shaders/compact_dot.glsl
 build/muse_matrix_f16_swiglu.spv: shaders/muse_matrix_f16.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
 
-build/muse_matrix_int8.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
-	glslc --target-env=vulkan1.3 -O $< -o $@
+build/muse_matrix_int8.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl $(RELAX) | build
+	glslc --target-env=vulkan1.3 -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_matrix_swiglu.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
@@ -128,7 +129,7 @@ build/muse_prompt_attention4.spv: shaders/muse_prompt_attention.comp $(RELAX) | 
 	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_prompt_attention_full.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
-	glslc --target-env=vulkan1.3 -DROLES -DFULL_CACHE -O $< -o $@.strict
+	glslc --target-env=vulkan1.3 -DFULL_CACHE -DWAVES=16 -O $< -o $@.strict
 	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_prompt_attention_full_short.spv: shaders/muse_prompt_attention.comp $(RELAX) | build

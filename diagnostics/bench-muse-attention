@@ -12,7 +12,7 @@ require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/compute'
 vk = Citri::Engine::MuseGlimmer15::RX7900XTX::Compute
 start = Integer(ARGV.fetch(0, 10_000))
 shader = File.expand_path("../build/#{ARGV.fetch(1, 'muse_prompt_attention')}.spv", __dir__)
-waves = Integer(ARGV.fetch(2, 8))
+waves = Integer(ARGV.fetch(2, ARGV[1] == 'muse_prompt_attention_full' ? 16 : 8))
 splits = Integer(ARGV.fetch(3, 1))
 # BATCH=N times N tokens (verification windows, with SPLITS splits of the
 # ring; with FULL=1, muse_prompt_attention_full_short).

@@ -181,7 +181,7 @@ def components(mode)
      ['Q, K, V, gate', %w[attn_q attn_k attn_v attn_gate].map(&m), %w[attn_q attn_k attn_v attn_gate]],
      ['attn_output', [m['attn_output']], %w[attn_output]],
      ['full attention (13 layers)', ['muse_prompt_attention_full']],
-     ['sliding attention (39 layers)', ['muse_prompt_attention']],
+     ['sliding attention (39 layers)', ['muse_prompt_attention4']],
      ['attention merge (op 31)', ['op 31']],
      ['norms and quantization (ops 26, 30, 27)', ['op 26', 'op 30', 'op 27']],
      ['prepare_prompt', ['prepare_prompt']],
