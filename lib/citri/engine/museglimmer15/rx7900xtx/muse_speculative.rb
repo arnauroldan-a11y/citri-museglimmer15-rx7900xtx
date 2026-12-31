@@ -3,6 +3,7 @@ require_relative 'muse_verifier'
 require_relative 'muse_drafter'
 require_relative 'muse_sampling'
 require_relative 'dflash2'
+require_relative 'context_ngram'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Runs the Muse Glimmer drafter on the target's device. Committed rows
@@ -148,12 +149,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # anchor's deferred injection must be pending in the drafter. between is
   # called between rounds, and may save the state of both and restore it.
   module MuseDFlash
-    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, between: nil)
+    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, between: nil, context: nil)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
+      history = ContextNgram.new(context) if context && ENV['CITRI_CONTEXT_NGRAM'] == '1'
       emit = lambda do |id|
         break false if Vocab.eog?(vocab, id)
+        history&.push(id)
         yield id
         emitted += 1
         emitted < limit
@@ -165,13 +168,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         pos = v.position
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
-        ids, parents, ms = fits ? DFlash2.tree(d, pos, anchor, fits, sampling, pace) : [[], nil, nil]
+        if !fits
+          ids, parents, ms = [], nil, nil
+        elsif history && (copy = history.propose(fits-1))
+          # No lattice run to consume the previous round's deferred rows.
+          d.flush_injection
+          ids, parents = copy
+          ms = nil
+        else
+          ids, parents, ms = DFlash2.tree(d, pos, anchor, fits, sampling, pace)
+        end
         elapsed[:draft] += clock.call-t
         t = clock.call
         rows = v.verify([anchor]+ids, parents: parents)
         elapsed[:verify_run] += clock.call-t
         path, next_id, sampling = DFlash2.follow(ids, parents, rows, sampling, rng) { |row| v.logits(row) }
         pace.add(path.size+1, ms) if ms
+        history.observe(path.size) if history && fits
         v.commit([0]+path)
         good = path.size
         t = clock.call
