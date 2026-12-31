@@ -7,9 +7,9 @@ class ImageCloseTest < Minitest::Test
 
   class FakeImages
     attr_reader :closed
-    def initialize; @open, @closed = true, 0; end
+    attr_accessor :idle
+    def initialize; @open, @closed, @idle = true, 0, 1.0; end
     def gpu_open? = @open
-    def idle = 1.0
     def close_gpu
       @closed += 1
       @open = false
@@ -17,15 +17,11 @@ class ImageCloseTest < Minitest::Test
     end
   end
 
-  class FakeGPU
-    def if_idle(&block) = block.call
-  end
-
   def test_the_closer_gives_the_encoder_up_when_idle
     cache = M::MusePromptCache.allocate
     images = FakeImages.new
     cache.instance_variable_set(:@images, images)
-    cache.instance_variable_set(:@gpu, FakeGPU.new)
+    cache.instance_variable_set(:@gpu, Citri::GPULock.new)
     cache.instance_variable_set(:@released, false)
     old = M::MusePromptCache.const_get(:IMAGES_IDLE)
     M::MusePromptCache.send(:remove_const, :IMAGES_IDLE)
@@ -55,7 +51,7 @@ class ImageCloseTest < Minitest::Test
       true
     end
     cache.instance_variable_set(:@images, images)
-    cache.instance_variable_set(:@gpu, FakeGPU.new)
+    cache.instance_variable_set(:@gpu, Citri::GPULock.new)
     cache.instance_variable_set(:@released, false)
     old = M::MusePromptCache.const_get(:IMAGES_IDLE)
     M::MusePromptCache.send(:remove_const, :IMAGES_IDLE)
@@ -64,6 +60,40 @@ class ImageCloseTest < Minitest::Test
     cache.instance_variable_get(:@image_closer).join
     assert_equal 1, closed
     refute images.gpu_open?
+  ensure
+    if M::MusePromptCache.const_defined?(:IMAGES_IDLE, false)
+      M::MusePromptCache.send(:remove_const, :IMAGES_IDLE)
+    end
+    M::MusePromptCache.const_set(:IMAGES_IDLE, old) if old
+  end
+
+  # A closer that has waited its turn must look again: an image that started
+  # encoding while it waited is no longer idle.
+  def test_the_closer_leaves_an_encoder_that_is_used_again
+    cache = M::MusePromptCache.allocate
+    images = FakeImages.new
+    images.idle = 2.0
+    gpu = Citri::GPULock.new
+    cache.instance_variable_set(:@images, images)
+    cache.instance_variable_set(:@gpu, gpu)
+    cache.instance_variable_set(:@released, false)
+    old = M::MusePromptCache.const_get(:IMAGES_IDLE)
+    M::MusePromptCache.send(:remove_const, :IMAGES_IDLE)
+    M::MusePromptCache.const_set(:IMAGES_IDLE, 0.02)
+    held, release = Queue.new, Queue.new
+    holder = Thread.new { gpu.synchronize { held << true; release.pop } }
+    held.pop
+    cache.send(:close_images_later)
+    closer = cache.instance_variable_get(:@image_closer)
+    sleep 0.08
+    images.idle = 0.0
+    release << true
+    holder.join
+    sleep 0.08
+    assert_equal 0, images.closed
+    images.idle = 2.0
+    closer.join
+    assert_equal 1, images.closed
   ensure
     if M::MusePromptCache.const_defined?(:IMAGES_IDLE, false)
       M::MusePromptCache.send(:remove_const, :IMAGES_IDLE)

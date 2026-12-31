@@ -249,10 +249,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           sleep wait
           # Nothing to do if restore_text has closed it.
           break unless images.gpu_open?
-          wait = IMAGES_IDLE - images.idle
-          next if wait.positive?
+          left = IMAGES_IDLE - images.idle
+          if left.positive?
+            wait = left
+            next
+          end
           wait = 1
-          @gpu.if_idle { images.close_gpu unless @released }
+          closed = false
+          @gpu.synchronize do
+            left = IMAGES_IDLE - images.idle
+            if left <= 0 && !@released
+              images.close_gpu
+              closed = true
+            elsif left.positive?
+              wait = left
+            end
+          end
+          break if closed
         end
       rescue StandardError => e
         warn "closing the image encoder failed: #{e.full_message}"
