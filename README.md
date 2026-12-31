@@ -38,7 +38,6 @@ The main options are:
 - `--parallel N`: answer up to N requests at a time, in turns of about a second (default 1).
 - `--gpu-sessions N`: keep N sessions in GPU memory (default: as many as fit beside the image encoder). With 1, the server uses 17.6 GiB.
 - `--cache-size MIB`: main memory for the other sessions (default 4,096).
-- `--cache-spacing N`: how close together the prompt cache keeps the points that a request can resume from, in tokens (default 8,192, a multiple of 512). If your client often changes text near the end of the prompt, try 2,048: less is processed again after a change, but new prompts take 1 to 3% longer, and more of the cache is used.
 - `--draft FILE`, `--mmproj FILE`: use a local drafter or vision projector.
 - `--disable-draft`, `--disable-vision`: run without speculative decoding or image input.
 - `--enable-graphics-queue`, `--disable-graphics-queue`: whether to run on the GPU's graphics queue, which is about 2% faster but makes a desktop on the same card stutter (default: only if no monitor is connected to the card when the server starts).
