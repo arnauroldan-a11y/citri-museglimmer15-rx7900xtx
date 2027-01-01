@@ -112,7 +112,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, ram_mib: budget, storage: storage,
                                  images: @images, image_token: @image_token, share_drafter: build.share, build: build,
-                                 gpu_sessions: gpu_sessions, graphics_queue: graphics_queue)
+                                 gpu_sessions: gpu_sessions, graphics_queue: graphics_queue, wrap_drafter: method(:drafter))
     @cache.allocate(@defaults)
     unless gpu_sessions || build.share
       warn "sessions in GPU memory: #{@cache.resident_sessions}, #{@cache.session_bytes / 2**20} MiB each"
@@ -166,6 +166,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     build
   end
   private :plan_memory
+
+  # The drafter for a reply, given DFlash2's. A subclass can put another around
+  # it: see DFlash2::Drafter, and ContextNgram.
+  def drafter(dflash2) = dflash2
 
   # The prompt cache, for the core's session files (POST /slots).
   def prompt_cache = @cache

@@ -39,7 +39,6 @@ The main options are:
 - `--gpu-sessions N`: keep N sessions in GPU memory (default: as many as fit beside the image encoder). With 1, the server uses 17.6 GiB.
 - `--cache-size MIB`: main memory for the other sessions (default 4,096).
 - `--draft FILE`, `--mmproj FILE`: use a local drafter or vision projector.
-- Set `CITRI_CONTEXT_NGRAM=1` to propose repeated text from the last 65,536 tokens during DFlash2 decoding. This is off by default. Each reply starts with DFlash2 and switches to copying when recent results predict at least as many tokens per millisecond. It can speed up copying and editing, but may slow down other tasks. The target verifies every proposal. Changes in floating-point rounding can change the output even with the same seed.
 - `--disable-draft`, `--disable-vision`: run without speculative decoding or image input.
 - `--enable-graphics-queue`, `--disable-graphics-queue`: whether to run on the GPU's graphics queue, which is about 2% faster but makes a desktop on the same card stutter (default: only if no monitor is connected to the card when the server starts).
 - `--chat-template-kwargs JSON`: set variables of the model's chat template; a request's `chat_template_kwargs` override them. For example, the system message starts with today's date, so a conversation is read again from its beginning after midnight; `'{"current_date":""}'` leaves the date out.

@@ -148,43 +148,38 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # token, at most limit, and stops at an end-of-generation token. The
   # anchor's deferred injection must be pending in the drafter. between is
   # called between rounds, and may save the state of both and restore it.
+  # drafter: makes the drafts, by itself or from d's.
   module MuseDFlash
-    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, between: nil, context: nil)
+    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, between: nil, drafter: DFlash2::Drafter.new(d))
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
-      history = ContextNgram.new(context) if context && ENV['CITRI_CONTEXT_NGRAM'] == '1'
       emit = lambda do |id|
         break false if Vocab.eog?(vocab, id)
-        history&.push(id)
         yield id
         emitted += 1
         emitted < limit
       end
-      pace = DFlash2::Pace.new
       live = emit.call(anchor)
       while live
         sampling = sampling.after_token(anchor)
         pos = v.position
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
-        if !fits
-          ids, parents, ms = [], nil, nil
-        elsif history && (copy = history.propose(fits-1))
-          # No lattice run to consume the previous round's deferred rows.
+        ids, parents = [], nil
+        if fits
+          ids, parents = drafter.draft(v.tokens, anchor, fits, sampling)
+          # More rows could be written past the end of the context.
+          ids, parents = ids.first(fits-1), parents.first(fits)
+          # The last round's features, unless DFlash2 has drafted from them.
           d.flush_injection
-          ids, parents = copy
-          ms = nil
-        else
-          ids, parents, ms = DFlash2.tree(d, pos, anchor, fits, sampling, pace)
         end
         elapsed[:draft] += clock.call-t
         t = clock.call
         rows = v.verify([anchor]+ids, parents: parents)
         elapsed[:verify_run] += clock.call-t
         path, next_id, sampling = DFlash2.follow(ids, parents, rows, sampling, rng) { |row| v.logits(row) }
-        pace.add(path.size+1, ms) if ms
-        history.observe(pos, ms, ids, path, next_id) if history && fits
+        drafter.accepted(path.size) if fits
         v.commit([0]+path)
         good = path.size
         t = clock.call
