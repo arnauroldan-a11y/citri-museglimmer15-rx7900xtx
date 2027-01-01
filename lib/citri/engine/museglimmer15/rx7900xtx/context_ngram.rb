@@ -1,4 +1,4 @@
-require_relative 'base'
+require_relative 'dflash2'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Propose one continuation of the current suffix. When no match qualifies,
@@ -21,7 +21,43 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @offset = nil if @offset && (@remaining -= 1) < 0
     end
 
+    # Start with DFlash2. Even on a draft round we can score a possible
+    # copy against the target tokens, without running a second verification.
     def propose(limit)
+      @candidate = lookup(limit)
+      [@candidate, [nil, *(0...@candidate.size)]] if @candidate && @prefer_copy
+    end
+
+    def observe(position, draft_ms, ids, path, next_id)
+      matched = path.size
+      if draft_ms
+        @draft_rate = rate(@draft_rate, matched, draft_ms)
+        return unless @candidate
+        matched = matches(ids, path, next_id)
+      else
+        track(matched)
+      end
+      cost = DFlash2.verify_ms(position, @candidate.size > 7)
+      @copy_rate = rate(@copy_rate, matched, cost)
+      @prefer_copy = @copy_rate >= @draft_rate
+    end
+
+    # Each round advances by the accepted path plus one target token.
+    # Give the latest tokens/ms estimate half the weight after the first.
+    def rate(previous, accepted, ms)
+      current = (accepted+1.0)/ms
+      previous ? (previous+current)/2 : current
+    end
+
+    def matches(ids, path, next_id)
+      path.each_with_index do |row, i|
+        return i unless @candidate[i] == ids[row-1]
+      end
+      @candidate[path.size] == next_id ? path.size+1 : path.size
+    end
+    private :rate, :matches
+
+    def lookup(limit)
       @source = nil
       n = @text.bytesize/4
       floor = [0, n-WINDOW].max
@@ -54,10 +90,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         best, ids, @source = length, path, distance
         break if best == MAX_MATCH
       end
-      [ids, [nil, *(0...ids.size)]] if ids
+      ids
     end
 
-    def observe(accepted)
+    def track(accepted)
       return unless @source
       @offset = accepted >= 4 ? @source : nil
       @remaining = 32
