@@ -3,7 +3,6 @@ require_relative 'muse_verifier'
 require_relative 'muse_drafter'
 require_relative 'muse_sampling'
 require_relative 'dflash2'
-require_relative 'context_ngram'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Runs the Muse Glimmer drafter on the target's device. Committed rows
