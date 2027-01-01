@@ -74,7 +74,7 @@ class MuseSamplingTest < Minitest::Test
     logits.each { |text, value| all[Tokens.id(text)] = value }
     row = all.each_with_index.max_by(count) { |v, _| v }.flat_map { |v, id| [id, v] }.pack('L<e'*count)
     read = 0
-    id = settings.sample(row, Random.new(1)) { read += 1; full ? all.pack('e*') : flunk('read all logits') }
+    id = settings.sample(row, 1, 7) { read += 1; full ? all.pack('e*') : flunk('read all logits') }
     [id, read]
   end
 

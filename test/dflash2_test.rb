@@ -46,16 +46,16 @@ class DFlash2Test < Minitest::Test
     def rest_lattice = raise('no long round')
     def row(before) = (0...TOKENS).zip(@target[before.last(2)]).flatten.pack('L<e'*TOKENS)
 
-    # The emitted tokens of one round from the anchor.
-    def round(anchor, sampling, rng, wide)
+    # The emitted tokens of one round from the anchor, at position 0.
+    def round(anchor, sampling, seed, wide)
       pace = M::DFlash2::Pace.new
       pace.add(0, 1e9) if wide # any extra token pays
-      ids, parents = M::DFlash2.tree(self, 0, anchor, wide ? 16 : 8, sampling, pace)
+      ids, parents = M::DFlash2.tree(self, 0, anchor, wide ? 16 : 8, sampling, seed, pace)
       @widths = (@widths || []) | [ids.size]
       texts = [[0, anchor]]
       ids.each_with_index { |id, i| texts << texts[parents[i+1]]+[id] }
       rows = texts.map { |text| row(text) }
-      path, id, = M::DFlash2.follow(ids, parents, rows, sampling, rng)
+      path, id, = M::DFlash2.follow(ids, parents, rows, sampling, seed, 0)
       @followed = @followed.to_i + path.size
       path.map { |r| ids[r-1] }+[id]
     end
@@ -67,15 +67,18 @@ class DFlash2Test < Minitest::Test
     toy = Toy.new
     sampling = M::Sampling.new(temperature: 1.0, top_p: 1.0)
     [false, true].each do |wide|
-      rng = Random.new(3)
       n = 10_000
       counts = Hash.new(0)
-      n.times do
-        text = toy.round(1, sampling, rng, wide)
+      n.times do |seed|
+        text = toy.round(1, sampling, seed, wide)
         # Rounds end after any number of tokens: complete the text to three
         # tokens from the target itself.
-        text << sampling.sample(toy.row([0, 1]+text), rng) while text.size < 3
+        text << sampling.sample(toy.row([0, 1]+text), seed, text.size+1) while text.size < 3
         counts[text.first(3)] += 1
+        # The drafts change how many tokens a round brings, not which.
+        alone = []
+        alone << sampling.sample(toy.row([0, 1]+alone), seed, alone.size+1) while alone.size < text.size
+        assert_equal alone, text
       end
       chance = lambda do |text|
         before = [0, 1]
@@ -92,7 +95,7 @@ class DFlash2Test < Minitest::Test
 
   def tree(confidences, pace: M::DFlash2::Pace.new, width: 16)
     drafter = Drafter.new(confidences)
-    ids, parents, = M::DFlash2.tree(drafter, 0, 1, width, M::Sampling.new(temperature: 0), pace)
+    ids, parents, = M::DFlash2.tree(drafter, 0, 1, width, M::Sampling.new(temperature: 0), 1, pace)
     [ids, parents, drafter.rests]
   end
 

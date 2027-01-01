@@ -43,7 +43,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The likeliest tree of tokens after the anchor: from the anchor alone,
     # again and again the token with the highest chance among those that
     # follow a token of the tree. A token's chance is the product along its
-    # path. Seven tokens fill eight rows. Fifteen are taken if the tokens they
+    # path, given how the target will draw it (Race.tree) unless the most likely
+    # one is taken. Seven tokens fill eight rows. Fifteen are taken if the tokens they
     # are expected to add bring more than the extra time does at the pace so
     # far; if the seven are one path, they may also reach into the block's
     # other rows. Returns [ids, parents, the round's ms]; row 0 is the
@@ -51,11 +52,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     #
     # The target's own draws are followed through the tree, so the tree has no
     # effect on the output's distribution.
-    def self.tree(handle,position,anchor,width,sampling,pace)
+    def self.tree(handle,position,anchor,width,sampling,seed,pace)
       raw = handle.lattice(position,anchor)
-      temperature = sampling.temperature.zero? ? 1.0 : sampling.temperature
+      temperature = sampling.temperature
       room = width > 8 ? 15 : 7
-      nodes = grow(raw,room,temperature,known = {})
+      known = {}
+      likeliest = lambda do |rows|
+        temperature.zero? ? grow(rows,room,known) : Race.tree(rows,room,temperature,seed,position+1)
+      end
+      nodes = likeliest.(raw)
       ids = 7
       ms = DRAFT_MS+verify_ms(position,false)
       if room > 7
@@ -64,7 +69,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         seven = nodes.first(7)
         deeper = seven.size == 7 && seven.each_with_index.all? { |n,i| n[2] == i } ? seven.last.first*REST_TOKENS-(extra+REST_MS)*pace.per_ms : 0.0
         if deeper > 0 && deeper > branches
-          nodes = grow(raw+handle.rest_lattice,room,temperature,known)
+          nodes = likeliest.(raw+handle.rest_lattice)
           ids, ms = 15, ms+extra+REST_MS
         elsif branches > 0
           ids, ms = 15, ms+extra
@@ -74,9 +79,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [nodes.map { |n| n[1] },[nil,*nodes.map { |n| n[2] }],ms]
     end
 
-    # The tree's first tokens, in the order taken: [chance, id, parent row].
-    # known: siblings by depth and predecessor, kept between calls.
-    def self.grow(raw,count,temperature,known)
+    # For greedy requests: the tree's first tokens, in the order taken, as
+    # [chance, id, parent row]. known: siblings by depth and predecessor, kept
+    # between calls.
+    def self.grow(raw,count,known)
       depths = raw.bytesize/1088
       # Open choices, the best sibling left of each row: [chance, siblings,
       # rank, parent row, depth, the parent's chance]. siblings: the candidate
@@ -86,7 +92,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         siblings = known[depth*16+predecessor] ||= begin
           logits = raw.byteslice(depth*1088+64*(1+predecessor),64).unpack('e16')
           peak = logits.max
-          [(0...16).sort_by { |k| -logits[k] },logits,peak,logits.sum { |v| Math.exp((v-peak)/temperature) }]
+          [(0...16).sort_by { |k| -logits[k] },logits,peak,logits.sum { |v| Math.exp(v-peak) }]
         end
         open << [before*trusted(1/siblings[3],depth),siblings,0,row,depth,before]
       end
@@ -98,7 +104,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         k = order[rank]
         nodes << [chance,raw.unpack1('e',offset: depth*1088+4*k).to_i,parent]
         if (other = order[rank+1])
-          best[0] = before*trusted(Math.exp((logits[other]-peak)/temperature)/total,depth)
+          best[0] = before*trusted(Math.exp(logits[other]-peak)/total,depth)
           best[2] = rank+1
         else
           open.delete_if { |o| o.equal?(best) }
@@ -118,8 +124,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # What may follow tokens (the conversation so far, not to be changed) and
       # the anchor after them: up to width-1 tokens (the rest is not used), and
       # for each row its parent row, as DFlash2.tree returns them.
-      def draft(tokens, anchor, width, sampling)
-        ids, parents, @ms = DFlash2.tree(@handle, tokens.size, anchor, width, sampling, @pace)
+      def draft(tokens, anchor, width, sampling, seed, position)
+        ids, parents, @ms = DFlash2.tree(@handle, position, anchor, width, sampling, seed, @pace)
         [ids, parents]
       end
 
@@ -128,16 +134,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # The token after the anchor, drawn from the target, and those after it
-    # along the branches: the rows accepted and the token after them. The block
-    # gives the logits of all tokens in a row, if the sampling needs them.
-    def self.follow(ids,parents,rows,sampling,rng)
+    # along the branches: the rows accepted and the token after them. position:
+    # the anchor's. The block gives the logits of all tokens in a row, if the
+    # sampling needs them.
+    def self.follow(ids,parents,rows,sampling,seed,position)
       path = []
       row = 0
-      id = sampling.sample(rows[row],rng) { yield row }
+      id = sampling.sample(rows[row],seed,position += 1) { yield row }
       while (row = (1..ids.size).find { |r| parents[r] == row && ids[r-1] == id })
         path << row
         sampling = sampling.after_token(id)
-        id = sampling.sample(rows[row],rng) { yield row }
+        id = sampling.sample(rows[row],seed,position += 1) { yield row }
       end
       [path,id,sampling]
     end
