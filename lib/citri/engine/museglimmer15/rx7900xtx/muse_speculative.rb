@@ -147,8 +147,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # token, at most limit, and stops at an end-of-generation token. The
   # anchor's deferred injection must be pending in the drafter. between is
   # called between rounds, and may save the state of both and restore it.
+  # drafter: makes the drafts, by itself or from d's.
   module MuseDFlash
-    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, between: nil)
+    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, between: nil, drafter: DFlash2::Drafter.new(d))
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
@@ -158,20 +159,26 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         emitted += 1
         emitted < limit
       end
-      pace = DFlash2::Pace.new
       live = emit.call(anchor)
       while live
         sampling = sampling.after_token(anchor)
         pos = v.position
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
-        ids, parents, ms = fits ? DFlash2.tree(d, pos, anchor, fits, sampling, pace) : [[], nil, nil]
+        ids, parents = [], nil
+        if fits
+          ids, parents = drafter.draft(v.tokens, anchor, fits, sampling)
+          # More rows could be written past the end of the context.
+          ids, parents = ids.first(fits-1), parents.first(fits)
+          # The last round's features, unless DFlash2 has drafted from them.
+          d.flush_injection
+        end
         elapsed[:draft] += clock.call-t
         t = clock.call
         rows = v.verify([anchor]+ids, parents: parents)
         elapsed[:verify_run] += clock.call-t
         path, next_id, sampling = DFlash2.follow(ids, parents, rows, sampling, rng) { |row| v.logits(row) }
-        pace.add(path.size+1, ms) if ms
+        drafter.accepted(path.size) if fits
         v.commit([0]+path)
         good = path.size
         t = clock.call

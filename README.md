@@ -9,6 +9,8 @@ The table below shows the throughput in tokens/s on an RX 7900 XTX with [Strata'
 | English | 1,553 | 51.1 | 1,565 | 146.7 ± 8.1 |
 | Python | 1,555 | 51.2 | 1,564 | 171.9 ± 14.6 |
 
+For answers that mostly repeat text from the conversation, such as returning a file after a small edit, a `ContextNgram` engine is also provided; decoding can exceed 500 tokens/s under such conditions.
+
 [Benchmarks](benchmark-muse-glimmer.md#stratas-frozen-prompts) · [DFlash2](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) · [Prefill](benchmark-muse-glimmer.md#muse-glimmer-15-prefill-on-the-rx-7900-xtx) · [Server](benchmark-muse-glimmer.md#the-server)
 
 Contexts of up to 1,048,576 tokens are supported on the RX 7900 XTX (24 GB), and up to 262,144 tokens on the RX 7900 XT (20 GB).
@@ -44,6 +46,8 @@ The main options are:
 - `--chat-template-kwargs JSON`: set variables of the model's chat template; a request's `chat_template_kwargs` override them. For example, the system message starts with today's date, so a conversation is read again from its beginning after midnight; `'{"current_date":""}'` leaves the date out.
 
 `citri --engine MuseGlimmer15/RX7900XTX --help` lists all options.
+
+`--engine MuseGlimmer15/RX7900XTX/ContextNgram` runs the same engine, with the same options, but drafts from earlier text when the answer repeats it. Returning a whole file after a small edit can be about twice as fast. Other answers change little.
 
 ## Building Manually
 

@@ -92,13 +92,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # the GPU holds, by default as many as fit beside the image encoder; one
     # if the drafter shares memory.
     def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil, share_drafter: false,
-                   build: nil, gpu_sessions: nil, graphics_queue: false, **options)
+                   build: nil, gpu_sessions: nil, graphics_queue: false, wrap_drafter: :itself.to_proc, **options)
       super(capacity, **options)
       @gpu_sessions, @graphics_queue = gpu_sessions, graphics_queue
       @model, @vocab, @gpu_index, @images, @image_token = model, vocab, gpu_index, images, image_token
       @draft_model = GGUF.new(draft) if draft
       @share_drafter = share_drafter && !!draft
       @build = build
+      @wrap_drafter = wrap_drafter
     end
 
     def resident_sessions = @slots&.count || 1
@@ -366,7 +367,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       timings&.finish_prompt
       if @drafter
         _, _, drafted, accepted, = MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, @target.widest, sampling, rng,
-                                                     between: method(:take_turns), &emit)
+                                                     between: method(:take_turns), drafter: @wrap_drafter.call(DFlash2::Drafter.new(@drafter)), &emit)
         timings&.record_drafts(drafted, accepted)
       else
         limit.times do |i|

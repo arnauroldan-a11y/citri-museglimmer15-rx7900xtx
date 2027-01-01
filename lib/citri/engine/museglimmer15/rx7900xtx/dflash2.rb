@@ -109,6 +109,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
     private_class_method :grow
 
+    # Drafts for one reply. Another drafter can wrap this one (the engine's
+    # drafter method) to replace its drafts: it needs these two methods, and
+    # calls this one's in the rounds that it leaves to it.
+    class Drafter
+      def initialize(handle) = (@handle, @pace = handle, Pace.new)
+
+      # What may follow tokens (the conversation so far, not to be changed) and
+      # the anchor after them: up to width-1 tokens (the rest is not used), and
+      # for each row its parent row, as DFlash2.tree returns them.
+      def draft(tokens, anchor, width, sampling)
+        ids, parents, @ms = DFlash2.tree(@handle, tokens.size, anchor, width, sampling, @pace)
+        [ids, parents]
+      end
+
+      # How many tokens of the last draft the target took.
+      def accepted(count) = @pace.add(count+1, @ms)
+    end
+
     # The token after the anchor, drawn from the target, and those after it
     # along the branches: the rows accepted and the token after them. The block
     # gives the logits of all tokens in a row, if the sampling needs them.
